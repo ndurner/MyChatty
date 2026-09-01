@@ -32,7 +32,8 @@ without duplicating request serialization or streaming parsing code.
 - Two-level provider/model selector for OpenAI, OpenRouter, and NVIDIA.
 - Model catalog entries for GPT-5.5, GPT-5.4 mini, GPT-5.5 Pro, OpenRouter
   models, and live-tested NVIDIA NIM models.
-- OpenRouter provider pinning for GLM-5.2 and region-specific Kimi K3 routes.
+- OpenRouter provider pinning for region-specific GLM-5.3, Kimi K3, and
+  GLM-5.3 Flash routes.
 - Settings for OpenAI, OpenRouter, NVIDIA, and Exa API keys plus Custom
   instructions.
 - Web search settings for provider-backed search and optional
@@ -154,7 +155,7 @@ Use `--dry-run` to inspect the JSON payload without making a network request:
 ```sh
 ./build/bin/mychatty-cli \
   --provider openrouter \
-  --model z-ai/glm-5.2 \
+  --model z-ai/glm-5.3 \
   --dry-run \
   --prompt "Say hello."
 ```
@@ -249,7 +250,8 @@ The built-in model catalog currently contains:
 | GPT-5.6 Sol | `openai/gpt-5.6-sol` | OpenRouter | |
 | GPT-5.6 Terra | `openai/gpt-5.6-terra` | OpenRouter | |
 | GPT-5.6 Luna | `openai/gpt-5.6-luna` | OpenRouter | |
-| GLM-5.2 | `z-ai/glm-5.2` | OpenRouter | Parasail |
+| GLM-5.3 (PRC) | `z-ai/glm-5.3` | OpenRouter | Z.ai |
+| GLM-5.3 (US) | `z-ai/glm-5.3` | OpenRouter | DeepInfra |
 | Kimi K3 (PRC) | `moonshotai/kimi-k3` | OpenRouter | Moonshot AI |
 | Kimi K3 (US) | `moonshotai/kimi-k3` | OpenRouter | Together |
 | Gemini 3.5 Flash | `google/gemini-3.5-flash` | OpenRouter | |
@@ -257,6 +259,8 @@ The built-in model catalog currently contains:
 | Gemini Pro Latest | `~google/gemini-pro-latest` | OpenRouter | |
 | GPT OSS 20B | `openai/gpt-oss-20b` | OpenRouter | |
 | Gemma 4 Free | `google/gemma-4-26b-a4b-it:free` | OpenRouter | |
+| GLM-5.3 Flash (PRC) | `z-ai/glm-5.3-flash` | OpenRouter | Z.ai |
+| GLM-5.3 Flash (US) | `z-ai/glm-5.3-flash` | OpenRouter | DeepInfra |
 | GLM-5.2 | `z-ai/glm-5.2` | NVIDIA | |
 | Nemotron 3 Ultra | `nvidia/nemotron-3-ultra-550b-a55b` | NVIDIA | |
 | GPT OSS 20B | `openai/gpt-oss-20b` | NVIDIA | |

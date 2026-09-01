@@ -602,7 +602,7 @@ void ChatController::appendAssistantAndBeginRequest()
 
     const ChatRequest request = makeRequest();
     if (hasImageAttachments(request.history) && !request.model.supportsImages) {
-        assistant.text = QStringLiteral("%1 does not support image input. Choose Gemma 4 Free or Kimi K3 for image analysis.")
+        assistant.text = QStringLiteral("%1 does not support image input. Choose Gemma 4 Free, Kimi K3, or GLM-5.3 Flash for image analysis.")
                              .arg(request.model.displayName);
         assistant.streaming = false;
         m_messages.update(assistantRow, assistant);

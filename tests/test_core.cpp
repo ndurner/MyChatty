@@ -152,10 +152,11 @@ private slots:
                  QString("openai/gpt-5.6-terra"));
         QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "5.6 Luna").apiModel,
                  QString("openai/gpt-5.6-luna"));
-        const ModelInfo glm = ModelCatalog::modelForDisplayName("GLM-5.2");
-        QCOMPARE(glm.apiModel, QString("z-ai/glm-5.2"));
+        const ModelInfo glm = ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "GLM-5.3", "PRC");
+        QCOMPARE(glm.apiModel, QString("z-ai/glm-5.3"));
         QCOMPARE(glm.provider, ApiProvider::OpenRouterChat);
-        QCOMPARE(glm.providerOnly, QStringList{"Parasail"});
+        QCOMPARE(glm.providerOnly, QStringList{"Z.ai"});
+        QCOMPARE(glm.countryFlag, QString("🇨🇳"));
         QVERIFY(!glm.supportsImages);
         const ModelInfo kimiK3 = ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "Kimi K3", "PRC");
         QCOMPARE(kimiK3.apiModel, QString("moonshotai/kimi-k3"));
@@ -176,6 +177,24 @@ private slots:
         QCOMPARE(buildOpenaiChatPayload(kimiK3Request).value("provider").toObject().value("only").toArray(),
                  QJsonArray{QString("Together")});
 
+        const ModelInfo glmFlash = ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "GLM-5.3 Flash", "PRC");
+        QCOMPARE(glmFlash.apiModel, QString("z-ai/glm-5.3-flash"));
+        QCOMPARE(glmFlash.provider, ApiProvider::OpenRouterChat);
+        QCOMPARE(glmFlash.providerOnly, QStringList{"Z.ai"});
+        QCOMPARE(glmFlash.countryFlag, QString("🇨🇳"));
+        QVERIFY(glmFlash.supportsImages);
+        QVERIFY(!glmFlash.supportsFiles);
+        const ModelInfo glmFlashUs = ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "GLM-5.3 Flash", "US");
+        QCOMPARE(glmFlashUs.providerOnly, QStringList{"DeepInfra"});
+        QCOMPARE(glmFlashUs.countryFlag, QString("🇺🇸"));
+        ChatRequest glmFlashRequest;
+        glmFlashRequest.model = glmFlash;
+        QCOMPARE(buildOpenaiChatPayload(glmFlashRequest).value("provider").toObject().value("only").toArray(),
+                 QJsonArray{QString("Z.ai")});
+        glmFlashRequest.model = glmFlashUs;
+        QCOMPARE(buildOpenaiChatPayload(glmFlashRequest).value("provider").toObject().value("only").toArray(),
+                 QJsonArray{QString("DeepInfra")});
+
         const QVariantList openRouterOptions = ModelCatalog::modelOptionsForProvider("OpenRouter");
         const auto optionFor = [&openRouterOptions](const QString &displayName) {
             for (const QVariant &option : openRouterOptions) {
@@ -190,6 +209,10 @@ private slots:
         QCOMPARE(kimiK3Categories.size(), 2);
         QCOMPARE(kimiK3Categories[0].toMap().value("name").toString(), QString("PRC"));
         QCOMPARE(kimiK3Categories[1].toMap().value("name").toString(), QString("US"));
+        const QVariantList glmFlashCategories = optionFor("GLM-5.3 Flash").value("providerCategories").toList();
+        QCOMPARE(glmFlashCategories.size(), 2);
+        QCOMPARE(glmFlashCategories[0].toMap().value("name").toString(), QString("PRC"));
+        QCOMPARE(glmFlashCategories[1].toMap().value("name").toString(), QString("US"));
         const ModelInfo gemma = ModelCatalog::modelForDisplayName("Gemma 4 Free");
         QCOMPARE(gemma.apiModel, QString("google/gemma-4-26b-a4b-it:free"));
         QCOMPARE(gemma.provider, ApiProvider::OpenRouterChat);
@@ -314,13 +337,14 @@ private slots:
                                      QStringLiteral("5.6 Luna")}) {
             verify("OpenRouter", model, fullOpenAI);
         }
-        verify("OpenRouter", "GLM-5.2", {{"High", "high"}, {"Extra High", "xhigh"}});
+        verify("OpenRouter", "GLM-5.3", {{"Instant", "low"}, {"High", "high"}, {"Extra High", "max"}});
         verify("OpenRouter", "Gemini 3.5 Flash", {{"Instant", "minimal"}, {"Medium", "medium"}, {"High", "high"}});
         verify("OpenRouter", "Gemini Flash Lite", {{"Instant", "minimal"}, {"Medium", "medium"}, {"High", "high"}});
         verify("OpenRouter", "Gemini Pro Latest", {{"Instant", "low"}, {"Medium", "medium"}, {"High", "high"}});
         verify("OpenRouter", "GPT OSS 20B", {{"Instant", "low"}, {"Medium", "medium"}, {"High", "high"}});
         verify("OpenRouter", "Kimi K3", {{"Default", ""}});
         verify("OpenRouter", "Gemma 4 Free", {{"Default", ""}});
+        verify("OpenRouter", "GLM-5.3 Flash", {{"Instant", "low"}, {"High", "high"}, {"Extra High", "max"}});
 
         verify("NVIDIA", "Nemotron 3 Ultra 550B A55B", {{"Instant", "none"}, {"Medium", "medium"}, {"High", "high"}});
         verify("NVIDIA", "GPT OSS 20B", {{"Instant", "low"}, {"Medium", "medium"}, {"High", "high"}});
@@ -346,7 +370,7 @@ private slots:
         QVERIFY(!payload.value("reasoning").toObject().contains("mode"));
     }
 
-    void openRouterPayloadPinsParasailForGlm()
+    void openRouterPayloadPinsSelectedProviderForGlm()
     {
         ChatMessage user;
         user.id = "u1";
@@ -354,14 +378,14 @@ private slots:
         user.text = "hello";
         ChatRequest request;
         request.history = {user};
-        request.model = ModelCatalog::modelForDisplayName("GLM-5.2");
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "GLM-5.3", "PRC");
         request.effort = "Medium";
         const QJsonObject payload = buildOpenaiChatPayload(request);
-        QCOMPARE(payload.value("model").toString(), QString("z-ai/glm-5.2"));
+        QCOMPARE(payload.value("model").toString(), QString("z-ai/glm-5.3"));
         const QJsonObject provider = payload.value("provider").toObject();
         QCOMPARE(provider.value("allow_fallbacks").toBool(), false);
-        QCOMPARE(provider.value("only").toArray().first().toString(), QString("Parasail"));
-        QCOMPARE(provider.value("order").toArray().first().toString(), QString("Parasail"));
+        QCOMPARE(provider.value("only").toArray().first().toString(), QString("Z.ai"));
+        QCOMPARE(provider.value("order").toArray().first().toString(), QString("Z.ai"));
     }
 
     void chatControllerDefaultsToFreeOpenRouterModel()

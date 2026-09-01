@@ -14,7 +14,8 @@ QList<ModelInfo> ModelCatalog::models()
         {"5.6 Sol", "GPT-5.6 Sol", "openai/gpt-5.6-sol", ApiProvider::OpenRouterChat, "OpenRouter", {}, true, true},
         {"5.6 Terra", "GPT-5.6 Terra", "openai/gpt-5.6-terra", ApiProvider::OpenRouterChat, "OpenRouter", {}, true, true},
         {"5.6 Luna", "GPT-5.6 Luna", "openai/gpt-5.6-luna", ApiProvider::OpenRouterChat, "OpenRouter", {}, true, true},
-        {"GLM-5.2", "GLM-5.2", "z-ai/glm-5.2", ApiProvider::OpenRouterChat, "OpenRouter", {"Parasail"}, false, false},
+        {"GLM-5.3", "GLM-5.3", "z-ai/glm-5.3", ApiProvider::OpenRouterChat, "OpenRouter", {"Z.ai"}, false, false, {}, "🇨🇳", "PRC"},
+        {"GLM-5.3", "GLM-5.3", "z-ai/glm-5.3", ApiProvider::OpenRouterChat, "OpenRouter", {"DeepInfra"}, false, false, {}, "🇺🇸", "US"},
         {"Kimi K3", "Kimi K3", "moonshotai/kimi-k3", ApiProvider::OpenRouterChat, "OpenRouter", {"Moonshot AI"}, true, false, {}, "🇨🇳", "PRC"},
         {"Kimi K3", "Kimi K3", "moonshotai/kimi-k3", ApiProvider::OpenRouterChat, "OpenRouter", {"Together"}, true, false, {}, "🇺🇸", "US"},
         {"Gemini 3.5 Flash", "Gemini 3.5 Flash", "google/gemini-3.5-flash", ApiProvider::OpenRouterChat, "OpenRouter", {}, true, true},
@@ -22,6 +23,8 @@ QList<ModelInfo> ModelCatalog::models()
         {"Gemini Pro Latest", "Gemini Pro Latest", "~google/gemini-pro-latest", ApiProvider::OpenRouterChat, "OpenRouter", {}, true, true},
         {"GPT OSS 20B", "GPT OSS 20B", "openai/gpt-oss-20b", ApiProvider::OpenRouterChat, "OpenRouter", {}, true, false},
         {"Gemma 4 Free", "Gemma 4 Free", "google/gemma-4-26b-a4b-it:free", ApiProvider::OpenRouterChat, "OpenRouter", {}, true, false},
+        {"GLM-5.3 Flash", "GLM-5.3 Flash", "z-ai/glm-5.3-flash", ApiProvider::OpenRouterChat, "OpenRouter", {"Z.ai"}, true, false, {}, "🇨🇳", "PRC"},
+        {"GLM-5.3 Flash", "GLM-5.3 Flash", "z-ai/glm-5.3-flash", ApiProvider::OpenRouterChat, "OpenRouter", {"DeepInfra"}, true, false, {}, "🇺🇸", "US"},
         {"GLM-5.2", "GLM-5.2", "z-ai/glm-5.2", ApiProvider::NvidiaChat, "NVIDIA", {}, false, false,
          QJsonObject{{"temperature", 1}, {"top_p", 1}, {"max_tokens", 16384}}},
         {"Nemotron 3 Ultra 550B A55B", "Nemotron 3 Ultra", "nvidia/nemotron-3-ultra-550b-a55b", ApiProvider::NvidiaChat, "NVIDIA", {}, false, false,
@@ -181,8 +184,8 @@ QVariantList ModelCatalog::effortOptionsForModel(const ModelInfo &model)
         return effortOptions();
     }
 
-    if (apiModel == QStringLiteral("z-ai/glm-5.2")) {
-        return {"High", "Extra High"};
+    if (apiModel == QStringLiteral("z-ai/glm-5.3")) {
+        return {"Instant", "High", "Extra High"};
     }
     if (apiModel == QStringLiteral("google/gemini-3.5-flash")
         || apiModel == QStringLiteral("google/gemini-3.1-flash-lite")
@@ -193,6 +196,9 @@ QVariantList ModelCatalog::effortOptionsForModel(const ModelInfo &model)
     if (apiModel == QStringLiteral("moonshotai/kimi-k3")
         || apiModel == QStringLiteral("google/gemma-4-26b-a4b-it:free")) {
         return {"Default"};
+    }
+    if (apiModel == QStringLiteral("z-ai/glm-5.3-flash")) {
+        return {"Instant", "High", "Extra High"};
     }
     return effortOptions();
 }
@@ -301,10 +307,23 @@ QString ModelCatalog::reasoningEffort(const ModelInfo &model, const QString &eff
         || apiModel == QStringLiteral("google/gemma-4-26b-a4b-it:free")) {
         return {};
     }
-    if (apiModel == QStringLiteral("z-ai/glm-5.2")) {
-        return normalized == QStringLiteral("extra high")
-            ? QStringLiteral("xhigh")
-            : QStringLiteral("high");
+    if (apiModel == QStringLiteral("z-ai/glm-5.3-flash")) {
+        if (normalized == QStringLiteral("instant")) {
+            return QStringLiteral("low");
+        }
+        if (normalized == QStringLiteral("extra high")) {
+            return QStringLiteral("max");
+        }
+        return QStringLiteral("high");
+    }
+    if (apiModel == QStringLiteral("z-ai/glm-5.3")) {
+        if (normalized == QStringLiteral("instant")) {
+            return QStringLiteral("low");
+        }
+        if (normalized == QStringLiteral("extra high")) {
+            return QStringLiteral("max");
+        }
+        return QStringLiteral("high");
     }
     if (apiModel == QStringLiteral("google/gemini-3.5-flash")
         || apiModel == QStringLiteral("google/gemini-3.1-flash-lite")) {
