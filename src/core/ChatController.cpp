@@ -433,7 +433,35 @@ void ChatController::setSelectedReasoningMode(const QString &value)
     emit selectorLabelChanged();
 }
 
+int ChatController::queuedPromptCount() const
+{
+    return m_queuedUserPrompts.size();
+}
+
 void ChatController::sendMessage(const QString &text)
+{
+    if (m_busy) {
+        if (!text.trimmed().isEmpty()) {
+            m_queuedUserPrompts.append(text);
+            emit queuedPromptsChanged();
+            setToast(QStringLiteral("Queued. Sends after the current reply."));
+        }
+        return;
+    }
+    sendUserMessage(text);
+}
+
+void ChatController::drainQueuedPrompt()
+{
+    while (!m_busy && !m_queuedUserPrompts.isEmpty()) {
+        const QString text = m_queuedUserPrompts.takeFirst();
+        emit queuedPromptsChanged();
+        sendUserMessage(text);
+        break;
+    }
+}
+
+void ChatController::sendUserMessage(const QString &text)
 {
     if (m_busy) {
         return;
@@ -457,6 +485,109 @@ void ChatController::sendMessage(const QString &text)
     emit userMessageSubmitted(m_messages.rowCount() - 1);
 
     appendAssistantAndBeginRequest();
+}
+
+void ChatController::abortActiveRequest()
+{
+    if (!m_busy) {
+        return;
+    }
+
+    // Snapshot the in-flight pipeline state before tearing it down; the
+    // retire/reset calls below clear all of these members.
+    const int streamRow = m_streamAssistantRow;
+    const bool hasCompletion = m_hasPendingCompletion;
+    const ChatResult result = m_pendingCompletionResult;
+    const ApiProvider provider = m_pendingCompletionProvider;
+    const QString pendingText = m_pendingTextDelta;
+    const QString pendingReasoning = m_pendingReasoningDelta;
+    const PendingToolApproval approval = m_pendingToolApproval;
+
+    retireClient();
+    m_pendingToolApproval = {};
+    resetStreamBuffer();
+
+    if (approval.active) {
+        // A web-page approval prompt was outstanding: cancel it, keep the tool
+        // outputs that were really produced, and record every call that never
+        // ran as cancelled so the transcript stays protocol-valid.
+        const QList<ChatMessage> &messages = m_messages.messages();
+        for (int row = 0; row < messages.size(); ++row) {
+            ChatMessage message = messages.at(row);
+            if (message.approval.value(QStringLiteral("id")).toString() != approval.approvalId) {
+                continue;
+            }
+            QJsonObject entry = message.approval;
+            entry[QStringLiteral("status")] = QStringLiteral("cancelled");
+            entry[QStringLiteral("decision")] = QStringLiteral("aborted");
+            message.approval = entry;
+            m_messages.update(row, message);
+            break;
+        }
+
+        appendToolOutputMessages(approval.batch);
+        appendSyntheticCancellation(approval.call.id, approval.batch.provider);
+        for (const ToolCall &call : approval.batch.remainingCalls) {
+            appendSyntheticCancellation(call.id, approval.batch.provider);
+        }
+        setBusy(false);
+        persistCurrentConversation();
+        setToast(QStringLiteral("Aborted."));
+        drainQueuedPrompt();
+        return;
+    }
+
+    if (hasCompletion && !result.rawOutputItems.isEmpty()) {
+        // The response arrived but its tool calls were never dispatched. Keep
+        // the assistant turn verbatim and close each dangling call with an
+        // explicit cancellation record; otherwise the next request would send
+        // an assistant turn with tool_calls but no matching tool outputs.
+        ChatMessage *message = assistantMessageAt(streamRow);
+        if (message) {
+            if (message->text.isEmpty() && !result.text.isEmpty()) {
+                message->text = result.text;
+            }
+            if (message->reasoning.isEmpty() && !result.reasoning.isEmpty()) {
+                message->reasoning = result.reasoning;
+            }
+            message->rawOutputItems = result.rawOutputItems;
+            message->rawResponse = result.rawResponse;
+            message->streaming = false;
+            m_messages.update(streamRow, *message);
+        }
+        const QList<ToolCall> calls = protocolAdapter(provider).extractToolCalls(result);
+        for (const ToolCall &call : calls) {
+            appendSyntheticCancellation(call.id, provider);
+        }
+        setBusy(false);
+        persistCurrentConversation();
+        setToast(QStringLiteral("Aborted before tools ran."));
+        drainQueuedPrompt();
+        return;
+    }
+
+    // Plain streaming abort: flush whatever already arrived and close the
+    // turn. A truncated assistant text message is accepted by every provider
+    // profile; an entirely empty placeholder is removed again.
+    ChatMessage *message = assistantMessageAt(streamRow);
+    if (message) {
+        message->text += pendingText;
+        message->reasoning += pendingReasoning;
+        message->streaming = false;
+        const bool emptyTurn = message->text.trimmed().isEmpty()
+            && message->reasoning.isEmpty()
+            && message->rawOutputItems.isEmpty();
+        m_messages.update(streamRow, *message);
+        if (emptyTurn) {
+            m_messages.removeAfter(streamRow - 1);
+        }
+    }
+    setBusy(false);
+    persistCurrentConversation();
+    setToast(streamRow >= 0 && m_messages.messages().size() > streamRow
+                 ? QStringLiteral("Aborted.")
+                 : QString());
+    drainQueuedPrompt();
 }
 
 void ChatController::appendAssistantAndBeginRequest()
@@ -515,7 +646,9 @@ void ChatController::beginRequest(const ChatRequest &request, int assistantRow, 
 {
     resetStreamBuffer();
     setBusy(true);
-    m_client = protocolAdapter(request.model.provider).createClient(&m_network);
+    m_client = m_testClientFactory
+        ? m_testClientFactory(&m_network)
+        : protocolAdapter(request.model.provider).createClient(&m_network);
 
     connect(m_client.get(), &ApiClient::textDelta, this, [this, assistantRow](const QString &delta) {
         queueTextDelta(assistantRow, delta);
@@ -549,6 +682,7 @@ void ChatController::beginRequest(const ChatRequest &request, int assistantRow, 
         if (finishedClient) {
             finishedClient->deleteLater();
         }
+        drainQueuedPrompt();
     });
 
     m_client->send(request);
@@ -662,6 +796,7 @@ void ChatController::completePendingRequestIfReady()
     m_streamAssistantRow = -1;
     setBusy(false);
     persistCurrentConversation();
+    drainQueuedPrompt();
 }
 
 void ChatController::resetStreamBuffer()
@@ -769,7 +904,7 @@ void ChatController::requestWebApproval(ToolBatch batch, const ToolCall &call, c
     setToast(QStringLiteral("Web Browser approval needed."));
 }
 
-void ChatController::appendToolOutputsAndContinue(const ToolBatch &batch)
+void ChatController::appendToolOutputMessages(const ToolBatch &batch)
 {
     for (const QJsonValue &outputValue : batch.completedOutputs) {
         ChatMessage tool;
@@ -779,6 +914,28 @@ void ChatController::appendToolOutputsAndContinue(const ToolBatch &batch)
         tool.rawOutputItems = QJsonArray{outputValue};
         m_messages.append(tool);
     }
+}
+
+void ChatController::appendSyntheticCancellation(const QString &callId, ApiProvider provider)
+{
+    if (callId.isEmpty()) {
+        return;
+    }
+    const QJsonObject output{
+        {QStringLiteral("success"), false},
+        {QStringLiteral("error"), QStringLiteral("Aborted by user before completion")},
+    };
+    ChatMessage tool;
+    tool.id = newId("msg");
+    tool.role = "assistant";
+    tool.createdAt = QDateTime::currentDateTimeUtc();
+    tool.rawOutputItems = QJsonArray{protocolAdapter(provider).serializeToolOutput(callId, output)};
+    m_messages.append(tool);
+}
+
+void ChatController::appendToolOutputsAndContinue(const ToolBatch &batch)
+{
+    appendToolOutputMessages(batch);
 
     ChatMessage assistant;
     assistant.id = newId("msg");
@@ -858,6 +1015,8 @@ void ChatController::forkConversation(int row)
     }
     resetStreamBuffer();
     m_pendingToolApproval = {};
+    m_queuedUserPrompts.clear();
+    emit queuedPromptsChanged();
     setBusy(false);
 
     const QList<ChatMessage> currentMessages = m_messages.messages();
@@ -983,6 +1142,8 @@ void ChatController::newChat()
     }
     resetStreamBuffer();
     m_pendingToolApproval = {};
+    m_queuedUserPrompts.clear();
+    emit queuedPromptsChanged();
     setBusy(false);
     m_currentConversationId.clear();
     m_conversationWebBrowserAlwaysApproved = false;
@@ -1001,6 +1162,8 @@ void ChatController::loadConversation(const QString &id)
             }
             resetStreamBuffer();
             m_pendingToolApproval = {};
+    m_queuedUserPrompts.clear();
+    emit queuedPromptsChanged();
             m_currentConversationId = conversation.id;
             m_conversationWebBrowserAlwaysApproved = conversation.webBrowserAlwaysApproved;
             m_selectedModel = conversation.model;
@@ -1044,6 +1207,8 @@ void ChatController::loadDemoConversation()
     }
     resetStreamBuffer();
     m_pendingToolApproval = {};
+    m_queuedUserPrompts.clear();
+    emit queuedPromptsChanged();
     setBusy(false);
     m_currentConversationId.clear();
     m_conversationWebBrowserAlwaysApproved = false;

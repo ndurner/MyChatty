@@ -9,6 +9,8 @@
 #include <QObject>
 #include <QTimer>
 #include <QVariantList>
+#include <QStringList>
+#include <functional>
 #include <memory>
 
 namespace MyChatty {
@@ -33,6 +35,7 @@ class ChatController : public QObject {
     Q_PROPERTY(QString selectedMenuTitle READ selectedMenuTitle NOTIFY selectedModelChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString toast READ toast NOTIFY toastChanged)
+    Q_PROPERTY(int queuedPromptCount READ queuedPromptCount NOTIFY queuedPromptsChanged)
 public:
     explicit ChatController(SettingsStore *settings, QObject *parent = nullptr);
 
@@ -52,6 +55,7 @@ public:
     QString selectedMenuTitle() const;
     bool busy() const;
     QString toast() const;
+    int queuedPromptCount() const;
 
     void setSelectedProvider(const QString &value);
     void setSelectedModel(const QString &value);
@@ -59,6 +63,7 @@ public:
     void setSelectedReasoningMode(const QString &value);
 
     Q_INVOKABLE void sendMessage(const QString &text);
+    Q_INVOKABLE void abortActiveRequest();
     Q_INVOKABLE void selectModel(const QString &model, const QString &providerCategory = {});
     Q_INVOKABLE void attachFiles(const QVariant &urls, const QString &origin);
     Q_INVOKABLE void removePendingAttachment(const QString &id);
@@ -85,10 +90,13 @@ signals:
     void selectorLabelChanged();
     void busyChanged();
     void toastChanged();
+    void queuedPromptsChanged();
     void userMessageSubmitted(int row);
     void toolApprovalRequested(int row);
 
 private:
+    void sendUserMessage(const QString &text);
+    void drainQueuedPrompt();
     void setBusy(bool value);
     void normalizeSelectedEffort();
     void setToast(const QString &message);
@@ -126,6 +134,8 @@ private:
 
     ToolBatch toolBatchForResult(const ChatResult &result, ApiProvider provider, int toolDepth) const;
     bool processToolBatch(ToolBatch batch);
+    void appendToolOutputMessages(const ToolBatch &batch);
+    void appendSyntheticCancellation(const QString &callId, ApiProvider provider);
     bool webApprovalRequired(const ToolCall &call, QString *verifiedProvenance = nullptr) const;
     void requestWebApproval(ToolBatch batch, const ToolCall &call, const QString &verifiedProvenance);
     void appendToolOutputsAndContinue(const ToolBatch &batch);
@@ -144,8 +154,10 @@ private:
     QString m_selectedReasoningMode = "Standard";
     bool m_busy = false;
     QString m_toast;
+    QStringList m_queuedUserPrompts;
     QNetworkAccessManager m_network;
     std::unique_ptr<ApiClient> m_client;
+    std::function<std::unique_ptr<ApiClient>(QNetworkAccessManager *)> m_testClientFactory;
     SpeechService m_speech;
 
     QTimer m_streamFlushTimer;

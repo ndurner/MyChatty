@@ -20,6 +20,11 @@ Item {
         textArea.text = ""
     }
 
+    function sendCurrentText() {
+        controller.sendMessage(textArea.text)
+        textArea.text = ""
+    }
+
     implicitHeight: column.implicitHeight
 
     Column {
@@ -135,10 +140,38 @@ Item {
         }
 
         Rectangle {
+            visible: root.editRow < 0 && controller.queuedPromptCount > 0
+            width: parent.width
+            implicitHeight: queuedRow.implicitHeight + 14
+            radius: 8
+            color: "#eef1f5"
+            border.color: "#dce2ea"
+
+            Row {
+                id: queuedRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 7
+                spacing: 8
+
+                Text {
+                    width: parent.width
+                    text: controller.queuedPromptCount === 1
+                          ? "1 message queued — sends after the current reply."
+                          : "%1 messages queued — they send after the current reply.".arg(controller.queuedPromptCount)
+                    color: "#3d4756"
+                    font.pixelSize: 13
+                    elide: Text.ElideRight
+                }
+            }
+        }
+
+        Rectangle {
             id: composerBox
             width: parent.width
-            height: Math.max(58, Math.min(118, textArea.implicitHeight + 22))
-            radius: height / 2
+            height: Math.max(58, Math.min(300, textArea.implicitHeight + 22))
+            radius: Math.min(29, height / 2)
             color: "#fbfbfb"
             border.color: "#ffffff"
             border.width: 1
@@ -165,6 +198,10 @@ Item {
                 TextArea {
                     id: textArea
                     width: Math.max(0, parent.width - (addButton.visible ? addButton.width + 8 : 0) - micButton.width - sendButton.width - 24)
+                    // Grow with content until the composer box hits its cap,
+                    // then become a viewport of exactly the remaining space.
+                    height: Math.min(implicitHeight, composerBox.height - 22)
+                    clip: true
                     anchors.verticalCenter: parent.verticalCenter
                     placeholderText: root.editRow >= 0 ? "Edit message" : "Ask AI"
                     textFormat: TextEdit.PlainText
@@ -175,10 +212,32 @@ Item {
                     background: null
                     topPadding: 8
                     bottomPadding: 8
+                    verticalAlignment: lineCount > 1 ? Text.AlignTop : Text.AlignVCenter
+                    // Qt's TextArea does not reliably follow the caret once it
+                    // scrolls internally, so keep the cursor line on screen by
+                    // hand: map the caret position to viewport coordinates and
+                    // nudge contentY whenever it approaches either edge.
+                    onCursorPositionChanged: {
+                        const caret = textArea.positionToRectangle(textArea.cursorPosition)
+                        const edge = 16
+                        if (caret.y < edge) {
+                            contentY = Math.max(0, contentY - (edge - caret.y))
+                        } else if (caret.y + caret.height > height - edge) {
+                            const maxScroll = Math.max(0, contentHeight - height + topPadding + bottomPadding)
+                            contentY = Math.min(maxScroll,
+                                                contentY + (caret.y + caret.height) - (height - edge))
+                        }
+                    }
                     Keys.onReturnPressed: function(event) {
-                        if ((event.modifiers & Qt.ShiftModifier) === 0) {
-                            event.accepted = true
-                            sendButton.clicked()
+                        const mods = event.modifiers & (Qt.ShiftModifier | Qt.AltModifier | Qt.ControlModifier | Qt.MetaModifier)
+                        event.accepted = true
+                        if (mods === 0) {
+                            if (root.editRow >= 0)
+                                sendButton.clicked()
+                            else
+                                sendCurrentText()
+                        } else {
+                            textArea.insert(textArea.cursorPosition, "\n")
                         }
                     }
                 }
@@ -204,11 +263,17 @@ Item {
                     width: 48
                     height: 48
                     anchors.verticalCenter: parent.verticalCenter
-                    enabled: !controller.busy
-                    text: controller.busy ? "…" : (root.editRow >= 0 ? "✓" : "↑")
-                    font.pixelSize: 25
+                    enabled: controller.busy || root.editRow >= 0
+                                 || textArea.length > 0 || controller.pendingAttachments.length > 0
+                    text: controller.busy ? "■" : (root.editRow >= 0 ? "✓" : "↑")
+                    font.pixelSize: controller.busy ? 20 : 25
                     font.weight: Font.Bold
+                    Accessible.name: controller.busy ? "Abort" : (root.editRow >= 0 ? "Save" : "Send")
                     onClicked: {
+                        if (controller.busy) {
+                            controller.abortActiveRequest()
+                            return
+                        }
                         if (root.editRow >= 0) {
                             controller.amendUserMessage(root.editRow, textArea.text)
                             root.finishEdit()
@@ -226,7 +291,8 @@ Item {
                     }
                     background: Rectangle {
                         radius: 24
-                        color: sendButton.enabled ? "#000000" : "#777777"
+                        color: !sendButton.enabled ? "#777777"
+                            : controller.busy ? "#e5484d" : "#000000"
                     }
                 }
             }

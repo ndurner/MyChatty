@@ -14,10 +14,22 @@
 #include <QDir>
 #include <QFile>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTest>
 #include <QTemporaryFile>
 
 using namespace MyChatty;
+
+class ApiClientProbe : public ApiClient {
+public:
+    explicit ApiClientProbe(QNetworkAccessManager *network, QObject *parent = nullptr)
+        : ApiClient(network, parent)
+    {
+    }
+    using ApiClient::networkErrorText;
+
+    void send(const ChatRequest &) override {}
+};
 
 namespace MyChatty {
 
@@ -63,21 +75,51 @@ public:
     {
         controller.m_conversations = conversations;
     }
+
+    static ChatMessageModel &messages(ChatController &controller)
+    {
+        return controller.m_messages;
+    }
+
+    static void primeStreamingAbort(ChatController &controller,
+                                    int streamRow,
+                                    const ChatResult &result,
+                                    ApiProvider provider)
+    {
+        controller.m_streamAssistantRow = streamRow;
+        controller.m_hasPendingCompletion = !result.rawOutputItems.isEmpty() || !result.text.isEmpty();
+        controller.m_pendingCompletionResult = result;
+        controller.m_pendingCompletionProvider = provider;
+        controller.setBusy(true);
+    }
+
+    static void queueStreamDeltas(ChatController &controller, const QString &text)
+    {
+        controller.m_pendingTextDelta += text;
+    }
+
+    static void useProbeClient(ChatController &controller)
+    {
+        // Keeps queue-drain tests offline: no request ever reaches a vendor API.
+        controller.m_testClientFactory = [](QNetworkAccessManager *network) {
+            return std::unique_ptr<ApiClient>(new ApiClientProbe(network));
+        };
+    }
 };
 
 } // namespace MyChatty
-
-class ApiClientProbe : public ApiClient {
-public:
-    using ApiClient::networkErrorText;
-
-    void send(const ChatRequest &) override {}
-};
 
 class CoreTests : public QObject {
     Q_OBJECT
 
 private slots:
+    void initTestCase()
+    {
+        // Abort handling persists the repaired transcript; keep test runs from
+        // touching the real application data directory.
+        QStandardPaths::setTestModeEnabled(true);
+    }
+
     void providerProfilesShareProtocolsWithoutSharingVendorConfiguration()
     {
         const ProviderProfile &openAI = providerProfile(ApiProvider::OpenAIResponses);
@@ -439,6 +481,208 @@ private slots:
             }},
         }};
         verify(ApiProvider::OpenRouterChat, chatResult);
+    }
+
+    void abortWithDanglingToolCallsRecordsCancellationsForBothApiShapes()
+    {
+        const auto verify = [](ApiProvider provider, const ChatResult &result) {
+            ChatController controller(nullptr);
+            ChatMessage user;
+            user.id = "u1";
+            user.role = "user";
+            user.text = "open pages";
+            ChatMessage assistant;
+            assistant.id = "a1";
+            assistant.role = "assistant";
+            assistant.streaming = true;
+            ChatControllerTestAccess::messages(controller).append(user);
+            ChatControllerTestAccess::messages(controller).append(assistant);
+
+            ChatControllerTestAccess::primeStreamingAbort(
+                controller, ChatControllerTestAccess::messages(controller).rowCount() - 1, result, provider);
+            QVERIFY(controller.busy());
+            controller.abortActiveRequest();
+
+            QVERIFY(!controller.busy());
+            QCOMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 4);
+            const QList<ChatMessage> messages = ChatControllerTestAccess::messages(controller).messages();
+
+            // The repaired transcript must serialize into a valid request:
+            // every assistant tool call is directly answered by one tool row.
+            const QList<ToolCall> calls =
+                protocolAdapter(provider).extractToolCalls(result);
+            QCOMPARE(calls.size(), 2);
+            QVERIFY(!messages.at(1).streaming);
+            QVERIFY(!messages.at(1).rawOutputItems.isEmpty());
+            int cursor = 2;
+            for (const ToolCall &call : calls) {
+                const QJsonArray items = messages.at(cursor).rawOutputItems;
+                QCOMPARE(items.size(), 1);
+                const QJsonObject item = items.first().toObject();
+                if (provider == ApiProvider::OpenAIResponses) {
+                    QCOMPARE(item.value("type").toString(), QString("function_call_output"));
+                    QCOMPARE(item.value("call_id").toString(), call.id);
+                    QVERIFY(item.value("output").toString().contains("Aborted by user"));
+                } else {
+                    QCOMPARE(item.value("role").toString(), QString("tool"));
+                    QCOMPARE(item.value("tool_call_id").toString(), call.id);
+                    QVERIFY(item.value("content").toString().contains("Aborted by user"));
+                }
+                ++cursor;
+            }
+
+            ChatRequest request;
+            request.history = messages;
+            request.model = ModelCatalog::modelForDisplayName("5.4-mini");
+            const QJsonArray serialized = provider == ApiProvider::OpenAIResponses
+                ? buildOpenaiResponsesPayload(request).value("input").toArray()
+                : buildOpenaiChatPayload(request).value("messages").toArray();
+            // responses: user + 2 x function_call + 2 x function_call_output
+            // chat:      user + assistant(tool_calls) + 2 x tool row
+            QCOMPARE(serialized.size(), provider == ApiProvider::OpenAIResponses ? 5 : 4);
+        };
+
+        ChatResult responsesResult;
+        responsesResult.rawOutputItems = QJsonArray{
+            QJsonObject{{"type", "function_call"}, {"name", "read_web_page_text"}, {"call_id", "call_1"}, {"arguments", "{}"}},
+            QJsonObject{{"type", "function_call"}, {"name", "read_web_page_text"}, {"call_id", "call_2"}, {"arguments", "{}"}},
+        };
+        verify(ApiProvider::OpenAIResponses, responsesResult);
+
+        ChatResult chatResult;
+        chatResult.rawOutputItems = QJsonArray{QJsonObject{
+            {"role", "assistant"},
+            {"tool_calls", QJsonArray{
+                QJsonObject{{"id", "call_1"}, {"type", "function"}, {"function", QJsonObject{{"name", "eval_javascript"}, {"arguments", "{}"}}}},
+                QJsonObject{{"id", "call_2"}, {"type", "function"}, {"function", QJsonObject{{"name", "eval_javascript"}, {"arguments", "{}"}}}},
+            }},
+        }};
+        verify(ApiProvider::OpenRouterChat, chatResult);
+    }
+
+    void abortDuringPendingApprovalCancelsApprovalAndDrainsBatch()
+    {
+        ChatController controller(nullptr);
+        ChatResult result;
+        result.rawOutputItems = QJsonArray{
+            QJsonObject{{"type", "function_call"}, {"name", "open_web_page"}, {"call_id", "call_1"}, {"arguments", "{\"url\":\"https://one.invalid\"}"}},
+            QJsonObject{{"type", "function_call"}, {"name", "open_web_page"}, {"call_id", "call_2"}, {"arguments", "{\"url\":\"https://two.invalid\"}"}},
+        };
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QCOMPARE(ChatControllerTestAccess::pendingCallId(controller), QString("call_1"));
+
+        // Production keeps busy=true while waiting for the approval decision.
+        ChatControllerTestAccess::primeStreamingAbort(controller, -1, ChatResult{}, ApiProvider::OpenAIResponses);
+        const int approvalRow = ChatControllerTestAccess::messages(controller).rowCount() - 1;
+
+        controller.abortActiveRequest();
+
+        QVERIFY(!controller.busy());
+        const QList<ChatMessage> messages = ChatControllerTestAccess::messages(controller).messages();
+        QCOMPARE(messages.at(approvalRow).approval.value("status").toString(), QString("cancelled"));
+
+        // Both calls must now carry explicit cancellation outputs so the next
+        // request pairs every function_call with a function_call_output.
+        int cancelOutputs = 0;
+        QStringList pairedIds;
+        for (const ChatMessage &message : messages) {
+            for (const QJsonValue &value : message.rawOutputItems) {
+                const QJsonObject item = value.toObject();
+                if (item.value("type").toString() != QLatin1String("function_call_output")) {
+                    continue;
+                }
+                ++cancelOutputs;
+                pairedIds.append(item.value("call_id").toString());
+            }
+        }
+        QCOMPARE(cancelOutputs, 2);
+        QVERIFY(pairedIds.contains("call_1"));
+        QVERIFY(pairedIds.contains("call_2"));
+    }
+
+    void sendMessageWhileBusyQueuesUntilPipelineDrains()
+    {
+        // A dummy key lets beginRequest create its (probe) client; the probe
+        // swallows send() so nothing ever reaches a vendor API.
+        SettingsStore settings;
+        settings.setOpenRouterKey(QStringLiteral("test-key"));
+        ChatController controller(&settings);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatControllerTestAccess::messages(controller).append(ChatMessage{});
+        ChatMessage assistant;
+        assistant.id = "a1";
+        assistant.role = "assistant";
+        assistant.streaming = true;
+        ChatControllerTestAccess::messages(controller).append(assistant);
+        ChatControllerTestAccess::primeStreamingAbort(
+            controller, 1, ChatResult{}, ApiProvider::OpenRouterChat);
+
+        controller.sendMessage(QStringLiteral("queued while busy"));
+        QCOMPARE(controller.queuedPromptCount(), 1);
+        QCOMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 2);
+
+        controller.abortActiveRequest();
+
+        // The aborted turn had produced nothing, so its placeholder was
+        // removed; the queued prompt then became the next user turn and a new
+        // (probe-client, offline) request started for it.
+        QVERIFY(controller.busy());
+        QCOMPARE(controller.queuedPromptCount(), 0);
+        QCOMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 3);
+        const QList<ChatMessage> messages = ChatControllerTestAccess::messages(controller).messages();
+        QVERIFY(messages.at(1).isUser());
+        QCOMPARE(messages.at(1).text, QString("queued while busy"));
+        QVERIFY(messages.at(2).streaming);
+    }
+
+    void newChatClearsQueuedPrompts()
+    {
+        ChatController controller(nullptr);
+        ChatControllerTestAccess::messages(controller).append(ChatMessage{});
+        ChatControllerTestAccess::primeStreamingAbort(
+            controller, 0, ChatResult{}, ApiProvider::OpenRouterChat);
+        controller.sendMessage(QStringLiteral("queued"));
+        QCOMPARE(controller.queuedPromptCount(), 1);
+
+        controller.newChat();
+        QCOMPARE(controller.queuedPromptCount(), 0);
+    }
+
+    void abortWhileStreamingKeepsPartialTextAndDropsEmptyTurns()
+    {
+        ChatController controller(nullptr);
+        ChatMessage user;
+        user.id = "u1";
+        user.role = "user";
+        user.text = "count";
+        ChatMessage assistant;
+        assistant.id = "a1";
+        assistant.role = "assistant";
+        assistant.text = "1, 2, 3";
+        assistant.streaming = true;
+        ChatControllerTestAccess::messages(controller).append(user);
+        ChatControllerTestAccess::messages(controller).append(assistant);
+
+        ChatControllerTestAccess::queueStreamDeltas(controller, ", 4");
+        ChatControllerTestAccess::primeStreamingAbort(
+            controller, ChatControllerTestAccess::messages(controller).rowCount() - 1, ChatResult{}, ApiProvider::OpenRouterChat);
+        controller.abortActiveRequest();
+
+        QVERIFY(!controller.busy());
+        QCOMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 2);
+        QCOMPARE(ChatControllerTestAccess::messages(controller).messages().at(1).text, QString("1, 2, 3, 4"));
+        QVERIFY(!ChatControllerTestAccess::messages(controller).messages().at(1).streaming);
+
+        // Aborting before anything arrived removes the empty placeholder.
+        ChatMessage emptyAssistant;
+        emptyAssistant.id = "a2";
+        emptyAssistant.role = "assistant";
+        emptyAssistant.streaming = true;
+        ChatControllerTestAccess::messages(controller).append(emptyAssistant);
+        ChatControllerTestAccess::primeStreamingAbort(
+            controller, ChatControllerTestAccess::messages(controller).rowCount() - 1, ChatResult{}, ApiProvider::OpenRouterChat);
+        controller.abortActiveRequest();
+        QCOMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 2);
     }
 
     void alwaysApprovalAppliesOnlyToCurrentConversation()
