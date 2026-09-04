@@ -43,25 +43,47 @@ Popup {
             clip: true
             spacing: 2
             model: controller.recents
-            delegate: Button {
+            delegate: Item {
+                id: recentDelegate
                 width: recentList.width
                 height: 58
-                padding: 0
-                onClicked: {
-                    controller.loadConversation(modelData.id)
-                    root.close()
-                }
-                background: Rectangle {
+                Rectangle {
+                    anchors.fill: parent
                     radius: 14
-                    color: down ? "#eeeeee" : "transparent"
+                    color: recentMouse.pressed || recentMouse.containsMouse ? "#eeeeee" : "transparent"
                 }
-                contentItem: Text {
+                Text {
+                    anchors.fill: parent
                     text: modelData.title
-                    width: parent.width
                     elide: Text.ElideRight
                     verticalAlignment: Text.AlignVCenter
                     color: "#111111"
                     font.pixelSize: 20
+                }
+                MouseArea {
+                    id: recentMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    onClicked: function(mouse) {
+                        if (mouse.button === Qt.RightButton) {
+                            exportMenu.popup()
+                        } else {
+                            controller.loadConversation(modelData.id)
+                            root.close()
+                        }
+                    }
+                    onPressAndHold: exportMenu.popup()
+                }
+                Menu {
+                    id: exportMenu
+                    MenuItem {
+                        text: "Export"
+                        onTriggered: {
+                            exportMenu.close()
+                            controller.exportConversation(modelData.id)
+                        }
+                    }
                 }
             }
             Text {

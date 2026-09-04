@@ -75,6 +75,8 @@ public:
     Q_INVOKABLE void resolveToolApproval(int row, const QString &decision);
     Q_INVOKABLE void newChat();
     Q_INVOKABLE void loadConversation(const QString &id);
+    Q_INVOKABLE void exportConversation(const QString &id);
+    Q_INVOKABLE void importConversation(const QUrl &url);
     Q_INVOKABLE void notifyNotImplemented(const QString &feature);
     Q_INVOKABLE void clearToast();
     Q_INVOKABLE void loadDemoConversation();
@@ -93,6 +95,7 @@ signals:
     void queuedPromptsChanged();
     void userMessageSubmitted(int row);
     void toolApprovalRequested(int row);
+    void shareFileRequested(const QString &path);
 
 private:
     void sendUserMessage(const QString &text);
@@ -171,6 +174,7 @@ private:
     int m_pendingCompletionToolDepth = 0;
     PendingToolApproval m_pendingToolApproval;
     bool m_conversationWebBrowserAlwaysApproved = false;
+    QString m_conversationSystemPrompt;
 };
 
 } // namespace MyChatty

@@ -4,7 +4,9 @@ import QtQuick.Controls
 Popup {
     id: root
     property var store
+    property var controller
     property string page: "settings"
+    signal importRequested()
 
     modal: true
     dim: true
@@ -148,6 +150,31 @@ Popup {
                                 value: store.exaKey
                                 onEdited: value => store.exaKey = value
                             }
+                        }
+                    }
+                    Text {
+                        text: "Chat History"
+                        color: "#969696"
+                        font.pixelSize: 21
+                        font.weight: Font.Bold
+                        leftPadding: 18
+                    }
+                    Button {
+                        width: parent.width
+                        height: 76
+                        text: "Import Chat Export"
+                        font.pixelSize: 22
+                        onClicked: root.importRequested()
+                        background: Rectangle {
+                            radius: 26
+                            color: "#ffffff"
+                        }
+                        contentItem: Text {
+                            text: parent.text
+                            color: "#111111"
+                            font: parent.font
+                            leftPadding: 22
+                            verticalAlignment: Text.AlignVCenter
                         }
                     }
 

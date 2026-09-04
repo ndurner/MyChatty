@@ -110,6 +110,28 @@ QString ConversationFileStore::importAttachment(const Attachment &attachment) co
     return relative;
 }
 
+QString ConversationFileStore::importDataAttachment(const QString &fileName, const QByteArray &bytes) const
+{
+    QString name = safeFileName(fileName);
+    QString relative = QStringLiteral("/uploads/%1").arg(name);
+    QString targetPath = resolvePath(relative, true);
+    for (int suffix = 2; QFileInfo::exists(targetPath); ++suffix) {
+        const QFileInfo info(name);
+        name = QStringLiteral("%1-%2%3").arg(info.completeBaseName(), QString::number(suffix),
+                                             info.suffix().isEmpty() ? QString() : QStringLiteral(".") + info.suffix());
+        relative = QStringLiteral("/uploads/%1").arg(name);
+        targetPath = resolvePath(relative, true);
+    }
+    if (targetPath.isEmpty()) {
+        return {};
+    }
+    QFile target(targetPath);
+    if (!target.open(QIODevice::WriteOnly | QIODevice::Truncate) || target.write(bytes) != bytes.size()) {
+        return {};
+    }
+    return targetPath;
+}
+
 QStringList ConversationFileStore::list(const QString &path) const
 {
     const QString absolute = resolvePath(path);

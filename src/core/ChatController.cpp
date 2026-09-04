@@ -6,11 +6,12 @@
 #include "ToolExecutor.h"
 
 #include <QClipboard>
-#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonDocument>
+#include <QMimeDatabase>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QUrl>
@@ -52,6 +53,24 @@ static QString titleFromReasoning(const QString &reasoning)
         }
     }
     return {};
+}
+
+static QString titleForMessages(const QList<ChatMessage> &messages)
+{
+    for (const ChatMessage &message : messages) {
+        if (message.isAssistant()) {
+            const QString title = titleFromReasoning(message.reasoning);
+            if (!title.isEmpty()) {
+                return title;
+            }
+        }
+    }
+    for (const ChatMessage &message : messages) {
+        if (message.isUser() && !message.text.trimmed().isEmpty()) {
+            return trimmedTitle(message.text);
+        }
+    }
+    return QStringLiteral("New chat");
 }
 
 static bool hasImageAttachments(const QList<ChatMessage> &messages)
@@ -629,7 +648,9 @@ ChatRequest ChatController::makeRequest() const
     request.model = ModelCatalog::modelForProviderAndDisplayName(m_selectedProvider, m_selectedModel, m_selectedProviderCategory);
     request.effort = m_selectedEffort;
     request.reasoningMode = m_selectedReasoningMode;
-    request.customInstructions = m_settings ? m_settings->customInstructions() : QString();
+    request.customInstructions = !m_conversationSystemPrompt.isEmpty()
+        ? m_conversationSystemPrompt
+        : (m_settings ? m_settings->customInstructions() : QString());
     request.apiKey = apiKeyForModel(request.model);
     request.exaApiKey = m_settings ? m_settings->exaKey() : QString();
     request.openRouterPdfEngine = m_settings ? m_settings->openRouterPdfEngine() : QStringLiteral("cloudflare-ai");
@@ -1047,22 +1068,7 @@ void ChatController::forkConversation(int row)
 
 void ChatController::shareMessage(int)
 {
-    const QJsonObject exported = ChatSerializer::exportConversation(
-        m_messages.messages(),
-        m_settings ? m_settings->customInstructions() : QString());
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-    const QString fileName = QStringLiteral("mychatty-chat-%1.json")
-                                 .arg(QDateTime::currentDateTimeUtc().toString("yyyyMMdd-hhmmss"));
-    const QString path = QDir(dir).filePath(fileName);
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        setToast(QStringLiteral("Could not write chat JSON."));
-        return;
-    }
-    file.write(QJsonDocument(exported).toJson(QJsonDocument::Indented));
-    file.close();
-    QDesktopServices::openUrl(QUrl::fromLocalFile(path));
-    setToast(QStringLiteral("Shared JSON: %1").arg(fileName));
+    exportConversation(m_currentConversationId);
 }
 
 void ChatController::readAloud(int row)
@@ -1147,6 +1153,7 @@ void ChatController::newChat()
     setBusy(false);
     m_currentConversationId.clear();
     m_conversationWebBrowserAlwaysApproved = false;
+    m_conversationSystemPrompt.clear();
     m_messages.clear();
     m_pendingAttachments.clear();
     emit pendingAttachmentsChanged();
@@ -1166,6 +1173,7 @@ void ChatController::loadConversation(const QString &id)
     emit queuedPromptsChanged();
             m_currentConversationId = conversation.id;
             m_conversationWebBrowserAlwaysApproved = conversation.webBrowserAlwaysApproved;
+            m_conversationSystemPrompt = conversation.systemPrompt;
             m_selectedModel = conversation.model;
             m_selectedProviderCategory = conversation.providerCategory;
             m_selectedProvider = conversation.provider.isEmpty()
@@ -1187,6 +1195,133 @@ void ChatController::loadConversation(const QString &id)
             return;
         }
     }
+}
+
+void ChatController::exportConversation(const QString &id)
+{
+    QList<ChatMessage> messages;
+    QString systemPrompt;
+    for (const Conversation &conversation : std::as_const(m_conversations)) {
+        if (conversation.id == id) {
+            messages = conversation.messages;
+            systemPrompt = conversation.systemPrompt;
+            break;
+        }
+    }
+    if (messages.isEmpty() && (id.isEmpty() || id == m_currentConversationId)) {
+        messages = m_messages.messages();
+        systemPrompt = m_conversationSystemPrompt;
+    }
+    if (messages.isEmpty()) {
+        setToast(QStringLiteral("Could not find that chat."));
+        return;
+    }
+    if (systemPrompt.isEmpty() && m_settings) {
+        systemPrompt = m_settings->customInstructions();
+    }
+
+#if defined(Q_OS_IOS) || defined(Q_OS_ANDROID)
+    const QString directory = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+                                  .filePath(QStringLiteral("MyChattyExports"));
+#else
+    const QString directory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+#endif
+    if (directory.isEmpty() || !QDir().mkpath(directory)) {
+        setToast(QStringLiteral("Could not access the export folder."));
+        return;
+    }
+    const QString fileName = QStringLiteral("mychatty-chat-%1.json")
+                                 .arg(QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-hhmmsszzz")));
+    const QString path = QDir(directory).filePath(fileName);
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        setToast(QStringLiteral("Could not write chat JSON."));
+        return;
+    }
+    const QJsonObject exported = ChatSerializer::exportConversation(messages, systemPrompt);
+    if (file.write(QJsonDocument(exported).toJson(QJsonDocument::Indented)) < 0) {
+        setToast(QStringLiteral("Could not write chat JSON."));
+        return;
+    }
+    file.close();
+
+#if defined(Q_OS_IOS) || defined(Q_OS_ANDROID)
+    emit shareFileRequested(path);
+    setToast(QStringLiteral("Opening share sheet…"));
+#else
+    setToast(QStringLiteral("Exported to Downloads: %1").arg(fileName));
+#endif
+}
+
+void ChatController::importConversation(const QUrl &url)
+{
+    const QString sourcePath = url.isLocalFile() ? url.toLocalFile() : url.toString();
+    QFile file(sourcePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        setToast(QStringLiteral("Could not open the selected export."));
+        return;
+    }
+    constexpr qint64 MaxExportBytes = 100 * 1000 * 1000;
+    if (file.size() > MaxExportBytes) {
+        setToast(QStringLiteral("The export is larger than 100 MB."));
+        return;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.read(MaxExportBytes + 1), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        setToast(QStringLiteral("The selected file is not valid chat JSON."));
+        return;
+    }
+
+    QList<ChatMessage> messages;
+    QString systemPrompt;
+    QString error;
+    if (!ChatSerializer::importConversation(document.object(), &messages, &systemPrompt, &error)) {
+        setToast(error);
+        return;
+    }
+
+    Conversation conversation;
+    conversation.id = newId(QStringLiteral("conv"));
+    ConversationFileStore attachmentStore(conversation.id);
+    for (ChatMessage &message : messages) {
+        for (Attachment &attachment : message.attachments) {
+            const QString dataUrl = attachment.url.toString();
+            const qsizetype comma = dataUrl.indexOf(',');
+            const QByteArray bytes = QByteArray::fromBase64(dataUrl.mid(comma + 1).toLatin1(),
+                                                            QByteArray::AbortOnBase64DecodingErrors);
+            QString fileName = attachment.fileName;
+            if (QFileInfo(fileName).suffix().isEmpty()) {
+                const QString suffix = QMimeDatabase().mimeTypeForName(attachment.mimeType).preferredSuffix();
+                if (!suffix.isEmpty()) {
+                    fileName += QStringLiteral(".") + suffix;
+                }
+            }
+            const QString path = attachmentStore.importDataAttachment(fileName, bytes);
+            if (path.isEmpty()) {
+                setToast(QStringLiteral("Could not save an imported attachment."));
+                return;
+            }
+            attachment.fileName = QFileInfo(path).fileName();
+            attachment.localPath = path;
+            attachment.url = QUrl::fromLocalFile(path);
+        }
+    }
+
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    conversation.title = titleForMessages(messages);
+    conversation.provider = m_selectedProvider;
+    conversation.model = m_selectedModel;
+    conversation.providerCategory = m_selectedProviderCategory;
+    conversation.effort = m_selectedEffort;
+    conversation.reasoningMode = m_selectedReasoningMode;
+    conversation.systemPrompt = systemPrompt;
+    conversation.createdAt = now;
+    conversation.updatedAt = now;
+    conversation.messages = messages;
+    ConversationStore::upsert(conversation);
+    refreshRecents();
+    setToast(QStringLiteral("Imported “%1” into chat history.").arg(conversation.title));
 }
 
 void ChatController::notifyNotImplemented(const QString &feature)
@@ -1212,6 +1347,7 @@ void ChatController::loadDemoConversation()
     setBusy(false);
     m_currentConversationId.clear();
     m_conversationWebBrowserAlwaysApproved = false;
+    m_conversationSystemPrompt.clear();
 
     ChatMessage user;
     user.id = newId("msg");
@@ -1267,6 +1403,7 @@ void ChatController::persistCurrentConversation()
     conversation.effort = m_selectedEffort;
     conversation.reasoningMode = m_selectedReasoningMode;
     conversation.webBrowserAlwaysApproved = m_conversationWebBrowserAlwaysApproved;
+    conversation.systemPrompt = m_conversationSystemPrompt;
     conversation.createdAt = QDateTime::currentDateTimeUtc();
     conversation.updatedAt = QDateTime::currentDateTimeUtc();
     conversation.messages = m_messages.messages();
@@ -1297,21 +1434,7 @@ QString ChatController::apiKeyForModel(const ModelInfo &model) const
 
 QString ChatController::titleForConversation() const
 {
-    for (const ChatMessage &message : m_messages.messages()) {
-        if (message.isAssistant()) {
-            const QString title = titleFromReasoning(message.reasoning);
-            if (!title.isEmpty()) {
-                return title;
-            }
-        }
-    }
-
-    for (const ChatMessage &message : m_messages.messages()) {
-        if (message.isUser() && !message.text.trimmed().isEmpty()) {
-            return trimmedTitle(message.text);
-        }
-    }
-    return QStringLiteral("New chat");
+    return titleForMessages(m_messages.messages());
 }
 
 ChatMessage *ChatController::assistantMessageAt(int row)

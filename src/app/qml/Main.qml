@@ -216,6 +216,14 @@ ApplicationWindow {
         onAccepted: chatController.attachFiles(selectedFiles, chooserOrigin)
     }
 
+    FileDialog {
+        id: importDialog
+        title: "Import Chat Export"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["Chat exports (*.json)", "All files (*)"]
+        onAccepted: chatController.importConversation(selectedFile)
+    }
+
     ModelEffortSelector {
         id: selector
         parent: Overlay.overlay
@@ -237,6 +245,8 @@ ApplicationWindow {
         id: settingsSheet
         parent: Overlay.overlay
         store: settingsStore
+        controller: chatController
+        onImportRequested: importDialog.open()
     }
 
     Rectangle {

@@ -14,6 +14,7 @@ public:
 
     QString rootPath() const;
     QString importAttachment(const Attachment &attachment) const;
+    QString importDataAttachment(const QString &fileName, const QByteArray &bytes) const;
 
     Q_INVOKABLE QStringList list(const QString &path = QStringLiteral("/")) const;
     Q_INVOKABLE QString readText(const QString &path) const;

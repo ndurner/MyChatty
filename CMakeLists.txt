@@ -63,7 +63,16 @@ qt_add_resources(mychatty_core "web_page_converter"
 qt_add_executable(MyChatty
     MACOSX_BUNDLE
     src/app/main.cpp
+    src/app/PlatformFileActions.h
 )
+if(IOS)
+    target_sources(MyChatty PRIVATE src/app/PlatformFileActions_ios.mm)
+elseif(ANDROID)
+    target_sources(MyChatty PRIVATE src/app/PlatformFileActions_android.cpp)
+    set_target_properties(MyChatty PROPERTIES QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/android")
+else()
+    target_sources(MyChatty PRIVATE src/app/PlatformFileActions.cpp)
+endif()
 set_target_properties(MyChatty PROPERTIES
     MACOSX_BUNDLE_GUI_IDENTIFIER de.ndurner.MyChatty
     MACOSX_BUNDLE_BUNDLE_NAME MyChatty

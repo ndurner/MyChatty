@@ -1287,16 +1287,59 @@ PAT: EP2866157A1
         user.id = "u1";
         user.role = "user";
         user.text = "hello";
-        ChatMessage assistant;
-        assistant.id = "a1";
-        assistant.role = "assistant";
-        assistant.text = "world";
-        const QJsonObject exported = ChatSerializer::exportConversation({user, assistant}, "system");
+        ChatMessage assistantMessage;
+        assistantMessage.id = "a1";
+        assistantMessage.role = "assistant";
+        assistantMessage.text = "world";
+        const QJsonObject exported = ChatSerializer::exportConversation({user, assistantMessage}, "system");
         const QJsonArray messages = exported.value("messages").toArray();
         QCOMPARE(messages.size(), 3);
         QCOMPARE(messages.first().toObject().value("role").toString(), QString("system"));
         QCOMPARE(messages.last().toObject().value("content").toString(), QString("world"));
     }
+
+    void currentOaiChatExportImportsTextAndAttachments()
+    {
+        const QByteArray fileBytes("hello attachment");
+        const QString dataUrl = QStringLiteral("data:text/plain;base64,%1")
+                                    .arg(QString::fromLatin1(fileBytes.toBase64()));
+        QJsonObject filePart;
+        filePart["url"] = dataUrl;
+        filePart["name"] = "notes.txt";
+        filePart["mime_type"] = "text/plain";
+        QJsonArray userContent;
+        userContent.append(QJsonObject{{"type", "text"}, {"text", "hello"}});
+        userContent.append(QJsonObject{{"type", "file"}, {"file", filePart}});
+        QJsonArray exportedMessages;
+        exportedMessages.append(QJsonObject{{"role", "system"}, {"content", "be concise"}});
+        exportedMessages.append(QJsonObject{{"role", "user"}, {"content", userContent}});
+        exportedMessages.append(QJsonObject{{"role", "assistant"}, {"content", "world"}});
+        const QJsonObject exported{{"messages", exportedMessages}};
+
+        QList<ChatMessage> messages;
+        QString systemPrompt;
+        QString error;
+        QVERIFY(ChatSerializer::importConversation(exported, &messages, &systemPrompt, &error));
+        QCOMPARE(error, QString());
+        QCOMPARE(systemPrompt, QString("be concise"));
+        QCOMPARE(messages.size(), 2);
+        QCOMPARE(messages.first().text, QString("hello"));
+        QCOMPARE(messages.first().attachments.size(), 1);
+        QCOMPARE(messages.first().attachments.first().fileName, QString("notes.txt"));
+        QCOMPARE(messages.first().attachments.first().url.toString(), dataUrl);
+    }
+
+    void legacyOaiChatExportIsRejected()
+    {
+        const QJsonObject legacy{{"history", QJsonArray{QJsonArray{"hello", "world"}}}};
+        QList<ChatMessage> messages;
+        QString systemPrompt;
+        QString error;
+        QVERIFY(!ChatSerializer::importConversation(legacy, &messages, &systemPrompt, &error));
+        QVERIFY(error.contains(QStringLiteral("current oai_chat export")));
+        QVERIFY(messages.isEmpty());
+    }
+
 };
 
 QTEST_MAIN(CoreTests)

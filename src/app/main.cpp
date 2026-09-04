@@ -1,5 +1,6 @@
 #include "ChatController.h"
 #include "MarkdownRenderer.h"
+#include "PlatformFileActions.h"
 #include "SettingsStore.h"
 
 #include <QGuiApplication>
@@ -21,6 +22,8 @@ int main(int argc, char *argv[])
     MyChatty::SettingsStore settings;
     MyChatty::ChatController chat(&settings);
     MyChatty::MarkdownRenderer markdown;
+    QObject::connect(&chat, &MyChatty::ChatController::shareFileRequested,
+                     &app, [](const QString &path) { MyChatty::shareFile(path); });
     QString initialUiState;
     bool verifyQmlLoad = false;
     const QStringList arguments = app.arguments();
