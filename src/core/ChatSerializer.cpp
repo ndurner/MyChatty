@@ -270,6 +270,7 @@ QJsonObject ChatSerializer::messageToStoreJson(const ChatMessage &message)
         {"text", message.text},
         {"createdAt", message.createdAt.toUTC().toString(Qt::ISODateWithMs)},
         {"reasoning", message.reasoning},
+        {"reasoningEffort", message.reasoningEffort},
         {"approval", message.approval},
         {"attachments", attachments},
         {"rawOutputItems", message.rawOutputItems},
@@ -289,6 +290,7 @@ ChatMessage ChatSerializer::messageFromStoreJson(const QJsonObject &object)
         message.createdAt = QDateTime::currentDateTimeUtc();
     }
     message.reasoning = object.value("reasoning").toString();
+    message.reasoningEffort = object.value("reasoningEffort").toString();
     message.approval = object.value("approval").toObject();
     message.rawOutputItems = object.value("rawOutputItems").toArray();
     message.toolIndicators = object.value("toolIndicators").toArray();

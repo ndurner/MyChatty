@@ -9,7 +9,7 @@ if(NOT IOS)
     set(QT_SKIP_AUTO_PLUGIN_INCLUSION ON)
 endif()
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 QuickDialogs2 Test WebView)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 QuickDialogs2 Test WebSockets WebView)
 
 qt_standard_project_setup(REQUIRES 6.8)
 
@@ -50,7 +50,7 @@ add_library(mychatty_core STATIC
     src/core/WebPageText.h
 )
 target_include_directories(mychatty_core PUBLIC src/core)
-target_link_libraries(mychatty_core PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::WebView)
+target_link_libraries(mychatty_core PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::WebSockets Qt6::WebView)
 
 qt_add_resources(mychatty_core "web_page_converter"
     PREFIX "/"

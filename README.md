@@ -26,12 +26,10 @@ without duplicating request serialization or streaming parsing code.
   currently selected model and effort.
 - Markdown rendering for assistant messages, including bold text, code fences,
   tables, links, and bare URLs.
-- Streaming OpenAI Responses API client in `OpenaiResponsesAPI`.
-- Streaming OpenAI-compatible chat-completions client in `OpenaiChatAPI` for
-  OpenRouter and NVIDIA NIM.
+- Streaming responses
 - Two-level provider/model selector for OpenAI, OpenRouter, and NVIDIA.
-- Model catalog entries for GPT-5.5, GPT-5.4 mini, GPT-5.5 Pro, OpenRouter
-  models, and live-tested NVIDIA NIM models.
+- Model catalog entries for GPT-6 Astra, GPT-5.6, GPT-5.5, GPT-5.4 mini,
+  OpenRouter models, and live-tested NVIDIA NIM models.
 - OpenRouter provider pinning for region-specific GLM-5.3, Kimi K3, and
   GLM-5.3 Flash routes.
 - Settings for OpenAI, OpenRouter, NVIDIA, and Exa API keys plus Custom
@@ -241,12 +239,13 @@ The built-in model catalog currently contains:
 
 | Display name | API model | API provider | Pinned provider |
 | --- | --- | --- | --- |
-| GPT-5.6 Sol | `gpt-5.6-sol` | OpenAI Responses | |
-| GPT-5.6 Terra | `gpt-5.6-terra` | OpenAI Responses | |
-| GPT-5.6 Luna | `gpt-5.6-luna` | OpenAI Responses | |
-| GPT-5.5 | `gpt-5.5` | OpenAI Responses | |
-| GPT-5.4 mini | `gpt-5.4-mini` | OpenAI Responses | |
-| GPT-5.5 Pro | `gpt-5.5-pro` | OpenAI Responses | |
+| GPT-6 Astra | `gpt-6-astra` | OpenAI Responses (WebSocket) | |
+| GPT-5.6 Sol | `gpt-5.6-sol` | OpenAI Responses (WebSocket) | |
+| GPT-5.6 Terra | `gpt-5.6-terra` | OpenAI Responses (WebSocket) | |
+| GPT-5.6 Luna | `gpt-5.6-luna` | OpenAI Responses (WebSocket) | |
+| GPT-5.5 | `gpt-5.5` | OpenAI Responses (WebSocket) | |
+| GPT-5.4 mini | `gpt-5.4-mini` | OpenAI Responses (WebSocket) | |
+| GPT-5.5 Pro | `gpt-5.5-pro` | OpenAI Responses (WebSocket) | |
 | GPT-5.6 Sol | `openai/gpt-5.6-sol` | OpenRouter | |
 | GPT-5.6 Terra | `openai/gpt-5.6-terra` | OpenRouter | |
 | GPT-5.6 Luna | `openai/gpt-5.6-luna` | OpenRouter | |

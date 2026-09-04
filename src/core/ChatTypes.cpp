@@ -420,8 +420,22 @@ static QJsonObject chatFunctionTool(const QJsonObject &responsesTool)
 QJsonObject OpenAIResponsesProtocolAdapter::buildPayload(const ChatRequest &request) const
 {
     QJsonArray input;
+    const bool supportsConfigurationUpdates = ModelCatalog::supportsMidTurnSteering(request.model);
+    const QString requestEffort = supportsConfigurationUpdates && !request.baseEffort.isEmpty()
+        ? request.baseEffort
+        : request.effort;
+    QString effectiveEffort = ModelCatalog::reasoningEffort(request.model, requestEffort);
     for (const ChatMessage &message : request.history) {
         if (message.isUser()) {
+            const QString messageEffort = ModelCatalog::reasoningEffort(request.model, message.reasoningEffort);
+            if (supportsConfigurationUpdates && !message.reasoningEffort.isEmpty()
+                && messageEffort != effectiveEffort) {
+                input.append(QJsonObject{
+                    {"type", "configuration_update"},
+                    {"reasoning", QJsonObject{{"effort", messageEffort}}},
+                });
+                effectiveEffort = messageEffort;
+            }
             input.append(QJsonObject{
                 {"role", "user"},
                 {"content", contentForResponsesUser(message)},
@@ -441,7 +455,7 @@ QJsonObject OpenAIResponsesProtocolAdapter::buildPayload(const ChatRequest &requ
     }
 
     QJsonObject reasoning{
-        {"effort", ModelCatalog::reasoningEffort(request.model, request.effort)},
+        {"effort", ModelCatalog::reasoningEffort(request.model, requestEffort)},
         {"summary", "auto"},
     };
     QJsonObject body{
@@ -452,7 +466,7 @@ QJsonObject OpenAIResponsesProtocolAdapter::buildPayload(const ChatRequest &requ
         {"reasoning", reasoning},
         {"text", QJsonObject{
             {"format", QJsonObject{{"type", "text"}}},
-            {"verbosity", ModelCatalog::textVerbosity(request.effort)},
+            {"verbosity", ModelCatalog::textVerbosity(requestEffort)},
         }},
         {"include", QJsonArray{"reasoning.encrypted_content"}},
     };
@@ -609,6 +623,46 @@ QJsonObject ChatCompletionsProtocolAdapter::buildPayload(const ChatRequest &requ
 QJsonObject buildOpenaiResponsesPayload(const ChatRequest &request)
 {
     return protocolAdapter(ApiProvider::OpenAIResponses).buildPayload(request);
+}
+
+QJsonObject buildOpenaiResponsesWebSocketEvent(const ChatRequest &request)
+{
+    QJsonObject event = buildOpenaiResponsesPayload(request);
+    event.remove(QStringLiteral("stream"));
+    event.remove(QStringLiteral("background"));
+    event[QStringLiteral("type")] = QStringLiteral("response.create");
+    event[QStringLiteral("stream_id")] = QStringLiteral("main");
+    return event;
+}
+
+QJsonObject buildOpenaiResponsesToolContinuationEvent(const ChatRequest &request,
+                                                       const QString &previousResponseId,
+                                                       const QStringList &callIds)
+{
+    QJsonObject event = buildOpenaiResponsesWebSocketEvent(request);
+    QJsonArray outputs;
+    const QJsonArray input = event.value(QStringLiteral("input")).toArray();
+    for (const QJsonValue &value : input) {
+        const QJsonObject item = value.toObject();
+        const QString type = item.value(QStringLiteral("type")).toString();
+        if ((type == QStringLiteral("function_call_output")
+             || type == QStringLiteral("custom_tool_call_output"))
+            && callIds.contains(item.value(QStringLiteral("call_id")).toString())) {
+            outputs.append(item);
+        }
+    }
+    event[QStringLiteral("previous_response_id")] = previousResponseId;
+    event[QStringLiteral("input")] = outputs;
+    return event;
+}
+
+QJsonObject buildOpenaiSteerEvent(const QString &responseId, const QString &text)
+{
+    return {
+        {QStringLiteral("type"), QStringLiteral("response.steer")},
+        {QStringLiteral("previous_response_id"), responseId},
+        {QStringLiteral("input"), text.trimmed()},
+    };
 }
 
 QJsonObject buildOpenaiChatPayload(const ChatRequest &request)

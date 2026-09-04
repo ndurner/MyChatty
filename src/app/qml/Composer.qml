@@ -157,7 +157,9 @@ Item {
 
                 Text {
                     width: parent.width
-                    text: controller.queuedPromptCount === 1
+                    text: controller.supportsMidTurnSteering
+                          ? "Steering update pending — it will redirect the current reply."
+                          : controller.queuedPromptCount === 1
                           ? "1 message queued — sends after the current reply."
                           : "%1 messages queued — they send after the current reply.".arg(controller.queuedPromptCount)
                     color: "#3d4756"
@@ -265,12 +267,21 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     enabled: controller.busy || root.editRow >= 0
                                  || textArea.length > 0 || controller.pendingAttachments.length > 0
-                    text: controller.busy ? "■" : (root.editRow >= 0 ? "✓" : "↑")
-                    font.pixelSize: controller.busy ? 20 : 25
+                    readonly property bool canSteer: controller.busy
+                                                       && controller.supportsMidTurnSteering
+                                                       && textArea.length > 0
+                    text: controller.busy && !canSteer ? "■" : (root.editRow >= 0 ? "✓" : "↑")
+                    font.pixelSize: controller.busy && !canSteer ? 20 : 25
                     font.weight: Font.Bold
-                    Accessible.name: controller.busy ? "Abort" : (root.editRow >= 0 ? "Save" : "Send")
+                    Accessible.name: canSteer ? "Steer current response"
+                                             : controller.busy ? "Abort"
+                                             : (root.editRow >= 0 ? "Save" : "Send")
                     onClicked: {
                         if (controller.busy) {
+                            if (canSteer) {
+                                sendCurrentText()
+                                return
+                            }
                             controller.abortActiveRequest()
                             return
                         }
@@ -292,7 +303,7 @@ Item {
                     background: Rectangle {
                         radius: 24
                         color: !sendButton.enabled ? "#777777"
-                            : controller.busy ? "#e5484d" : "#000000"
+                            : controller.busy && !sendButton.canSteer ? "#e5484d" : "#000000"
                     }
                 }
             }

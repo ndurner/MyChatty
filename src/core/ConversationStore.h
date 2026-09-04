@@ -14,6 +14,7 @@ struct Conversation {
     QString model;
     QString providerCategory;
     QString effort;
+    QString baseEffort;
     QString reasoningMode = QStringLiteral("Standard");
     bool webBrowserAlwaysApproved = false;
     QString systemPrompt;

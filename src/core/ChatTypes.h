@@ -39,6 +39,7 @@ struct ChatMessage {
     QList<Attachment> attachments;
     QDateTime createdAt;
     QString reasoning;
+    QString reasoningEffort;
     QJsonObject approval;
     QJsonArray rawOutputItems;
     QJsonArray toolIndicators;
@@ -53,6 +54,7 @@ struct ChatRequest {
     QList<ChatMessage> history;
     ModelInfo model;
     QString effort;
+    QString baseEffort;
     QString reasoningMode = QStringLiteral("Standard");
     QString customInstructions;
     QString apiKey;
@@ -93,6 +95,11 @@ QString guessMimeType(const QString &path);
 QString fileNameFromUrl(const QUrl &url);
 
 QJsonObject buildOpenaiResponsesPayload(const ChatRequest &request);
+QJsonObject buildOpenaiResponsesWebSocketEvent(const ChatRequest &request);
+QJsonObject buildOpenaiResponsesToolContinuationEvent(const ChatRequest &request,
+                                                       const QString &previousResponseId,
+                                                       const QStringList &callIds);
+QJsonObject buildOpenaiSteerEvent(const QString &responseId, const QString &text);
 QJsonObject buildOpenaiChatPayload(const ChatRequest &request);
 
 } // namespace MyChatty

@@ -1,48 +1,270 @@
 #include "OpenaiResponsesAPI.h"
 
-#include "ApiProtocolAdapter.h"
-
 #include <QJsonDocument>
-#include <QNetworkReply>
+#include <QNetworkRequest>
 
 namespace MyChatty {
 
 OpenaiResponsesAPI::OpenaiResponsesAPI(QObject *parent)
     : ApiClient(parent)
 {
-    connect(&m_parser, &SseParser::eventReceived, this, &OpenaiResponsesAPI::handleEvent);
 }
 
 OpenaiResponsesAPI::OpenaiResponsesAPI(QNetworkAccessManager *network, QObject *parent)
     : ApiClient(network, parent)
 {
-    connect(&m_parser, &SseParser::eventReceived, this, &OpenaiResponsesAPI::handleEvent);
 }
 
 void OpenaiResponsesAPI::send(const ChatRequest &request)
 {
+    if (m_requestActive) {
+        emit failed(QStringLiteral("An OpenAI response is already in progress."));
+        emit settled();
+        return;
+    }
+
+    const bool isSteeredToolContinuation = !m_steeredToolParentId.isEmpty();
     m_done = false;
+    m_requestActive = true;
     m_result = {};
-    m_responseBody.clear();
     m_pendingError.clear();
+    m_activeResponseId.clear();
+    m_steeringSupported = ModelCatalog::supportsMidTurnSteering(request.model);
+    if (!isSteeredToolContinuation) {
+        m_submittedSteers.clear();
+        m_steeredContinuationsPending = 0;
+        m_steerSent = false;
+    }
 
-    const ProviderProfile &profile = providerProfile(request.model.provider);
-    QNetworkRequest networkRequest = jsonRequest(QUrl(profile.endpoint), request.apiKey);
-    const QByteArray body = QJsonDocument(profile.protocol->buildPayload(request)).toJson(QJsonDocument::Compact);
-    m_reply = m_network->post(networkRequest, body);
+    m_pendingRequestEvent = requestEvent(request);
+    ensureWebSocket(request.apiKey);
+    sendPendingRequest();
+}
 
-    connect(m_reply, &QNetworkReply::readyRead, this, [this]() {
-        if (!m_reply) {
+bool OpenaiResponsesAPI::supportsPersistentConnection() const
+{
+    return true;
+}
+
+QJsonObject OpenaiResponsesAPI::requestEvent(const ChatRequest &request)
+{
+    if (m_steeredToolParentId.isEmpty()) {
+        return buildOpenaiResponsesWebSocketEvent(request);
+    }
+    const QJsonObject event = buildOpenaiResponsesToolContinuationEvent(
+        request, m_steeredToolParentId, m_steeredToolCallIds.values());
+    m_steeredToolParentId.clear();
+    m_steeredToolCallIds.clear();
+    return event;
+}
+
+void OpenaiResponsesAPI::ensureWebSocket(const QString &apiKey)
+{
+    if (m_webSocket && m_apiKey == apiKey
+        && m_webSocket->state() != QAbstractSocket::UnconnectedState
+        && m_webSocket->state() != QAbstractSocket::ClosingState) {
+        return;
+    }
+
+    if (m_webSocket) {
+        m_webSocket->disconnect(this);
+        m_webSocket->close();
+        m_webSocket.reset();
+    }
+    m_apiKey = apiKey;
+    m_webSocket = std::make_unique<QWebSocket>();
+    connect(m_webSocket.get(), &QWebSocket::connected,
+            this, &OpenaiResponsesAPI::sendPendingRequest);
+    connect(m_webSocket.get(), &QWebSocket::textMessageReceived,
+            this, &OpenaiResponsesAPI::handleWebSocketMessage);
+    connect(m_webSocket.get(), &QWebSocket::errorOccurred, this, [this](QAbstractSocket::SocketError) {
+        if (m_webSocket) {
+            failWebSocket(m_webSocket->errorString());
+        }
+    });
+    connect(m_webSocket.get(), &QWebSocket::disconnected, this, [this]() {
+        if (m_requestActive && !m_done) {
+            failWebSocket(QStringLiteral("OpenAI WebSocket closed before the response finished."));
+        }
+    });
+
+    QNetworkRequest socketRequest(QUrl(QStringLiteral("wss://api.openai.com/v1/responses")));
+    socketRequest.setRawHeader("Authorization", (QStringLiteral("Bearer ") + apiKey).toUtf8());
+    m_webSocket->open(socketRequest);
+}
+
+void OpenaiResponsesAPI::sendPendingRequest()
+{
+    if (!m_webSocket || m_webSocket->state() != QAbstractSocket::ConnectedState
+        || m_pendingRequestEvent.isEmpty()) {
+        return;
+    }
+    const QString message = QString::fromUtf8(
+        QJsonDocument(m_pendingRequestEvent).toJson(QJsonDocument::Compact));
+    if (m_webSocket->sendTextMessage(message) < 0) {
+        failWebSocket(QStringLiteral("Could not send the OpenAI WebSocket request."));
+        return;
+    }
+    m_pendingRequestEvent = {};
+}
+
+bool OpenaiResponsesAPI::steer(const QString &text)
+{
+    const QString trimmed = text.trimmed();
+    if (!m_steeringSupported || !m_requestActive || !m_webSocket || trimmed.isEmpty()
+        || (m_webSocket->state() != QAbstractSocket::ConnectedState
+            && m_webSocket->state() != QAbstractSocket::ConnectingState)
+        || !m_submittedSteers.isEmpty() || m_steeredContinuationsPending > 0) {
+        return false;
+    }
+    m_submittedSteers.append(trimmed);
+    if (m_activeResponseId.isEmpty() || sendPendingSteer()) {
+        return true;
+    }
+    m_submittedSteers.removeLast();
+    return false;
+}
+
+bool OpenaiResponsesAPI::sendPendingSteer()
+{
+    if (!m_webSocket || m_activeResponseId.isEmpty() || m_submittedSteers.isEmpty() || m_steerSent) {
+        return false;
+    }
+    const QJsonObject event = buildOpenaiSteerEvent(m_activeResponseId, m_submittedSteers.first());
+    if (m_webSocket->sendTextMessage(QString::fromUtf8(QJsonDocument(event).toJson(QJsonDocument::Compact))) < 0) {
+        return false;
+    }
+    m_steerSent = true;
+    return true;
+}
+
+void OpenaiResponsesAPI::cancel()
+{
+    m_done = true;
+    m_requestActive = false;
+    m_pendingRequestEvent = {};
+    if (m_webSocket) {
+        m_webSocket->close();
+    }
+    emit settled();
+}
+
+bool OpenaiResponsesAPI::completedResponseNeedsToolContinuation(const QJsonObject &response)
+{
+    if (m_steeredContinuationsPending <= 0) {
+        return false;
+    }
+    QSet<QString> callIds;
+    for (const QJsonValue &value : response.value(QStringLiteral("output")).toArray()) {
+        const QJsonObject item = value.toObject();
+        const QString type = item.value(QStringLiteral("type")).toString();
+        if (type == QStringLiteral("function_call") || type == QStringLiteral("custom_tool_call")) {
+            const QString callId = item.value(QStringLiteral("call_id")).toString(
+                item.value(QStringLiteral("id")).toString());
+            if (!callId.isEmpty()) {
+                callIds.insert(callId);
+            }
+        }
+    }
+    if (callIds.isEmpty()) {
+        return false;
+    }
+    m_steeredToolParentId = response.value(QStringLiteral("id")).toString();
+    m_steeredToolCallIds = callIds;
+    return !m_steeredToolParentId.isEmpty();
+}
+
+void OpenaiResponsesAPI::handleWebSocketMessage(const QString &message)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(message.toUtf8());
+    if (!doc.isObject()) {
+        return;
+    }
+    const QJsonObject object = doc.object();
+    const QString type = object.value(QStringLiteral("type")).toString();
+    if (type == QStringLiteral("response.created")) {
+        m_activeResponseId = object.value(QStringLiteral("response")).toObject().value(QStringLiteral("id")).toString();
+        if (m_steeredContinuationsPending > 0) {
+            --m_steeredContinuationsPending;
+            m_result = {};
+        }
+        if (!m_submittedSteers.isEmpty() && !m_steerSent) {
+            if (!sendPendingSteer()) {
+                const QString text = m_submittedSteers.takeFirst();
+                emit steeringFailed(text, QStringLiteral("Could not send the steering update."));
+            }
+        }
+    } else if (type == QStringLiteral("response.steer.accepted")) {
+        ++m_steeredContinuationsPending;
+        if (!m_submittedSteers.isEmpty()) {
+            emit steeringAccepted(m_submittedSteers.takeFirst());
+        }
+        m_steerSent = false;
+    } else if (type == QStringLiteral("response.steer.failed")) {
+        const QJsonObject steerObject = object.value(QStringLiteral("steer")).toObject();
+        QString text = steerObject.value(QStringLiteral("input")).toString();
+        if (text.isEmpty() && !m_submittedSteers.isEmpty()) {
+            text = m_submittedSteers.takeFirst();
+        } else {
+            m_submittedSteers.removeOne(text);
+        }
+        m_steerSent = false;
+        const QString error = object.value(QStringLiteral("error")).toObject()
+                                  .value(QStringLiteral("message")).toString(QStringLiteral("Steering was rejected."));
+        emit steeringFailed(text, error);
+    }
+
+    if (type == QStringLiteral("response.incomplete")) {
+        const QJsonObject response = object.value(QStringLiteral("response")).toObject();
+        const QString reason = response.value(QStringLiteral("incomplete_details")).toObject()
+                                   .value(QStringLiteral("reason")).toString();
+        if (reason == QStringLiteral("steered")) {
+            m_result.rawEvents.append(object);
             return;
         }
-        const QByteArray chunk = m_reply->readAll();
-        m_responseBody.append(chunk);
-        if (m_responseBody.size() > 4096) {
-            m_responseBody.truncate(4096);
+        failWebSocket(reason.isEmpty()
+                          ? QStringLiteral("OpenAI returned an incomplete response.")
+                          : QStringLiteral("OpenAI response incomplete: %1").arg(reason));
+        return;
+    }
+    if (type == QStringLiteral("response.completed")) {
+        const QJsonObject response = object.value(QStringLiteral("response")).toObject();
+        if (response.value(QStringLiteral("id")).toString() != m_activeResponseId) {
+            m_result.rawEvents.append(object);
+            return;
         }
-        m_parser.feed(chunk);
-    });
-    connect(m_reply, &QNetworkReply::finished, this, &OpenaiResponsesAPI::finishFromReply);
+        if (completedResponseNeedsToolContinuation(response)) {
+            handleEvent(type, message.toUtf8());
+            completeIfNeeded();
+            return;
+        }
+        if (m_steeredContinuationsPending > 0 || !m_submittedSteers.isEmpty()) {
+            m_result.rawEvents.append(object);
+            return;
+        }
+    }
+
+    handleEvent(type, message.toUtf8());
+    if (type == QStringLiteral("response.completed") && m_pendingError.isEmpty()) {
+        completeIfNeeded();
+    } else if ((type == QStringLiteral("response.failed") || type == QStringLiteral("error"))
+               && !m_pendingError.isEmpty()) {
+        failWebSocket(m_pendingError);
+    }
+}
+
+void OpenaiResponsesAPI::failWebSocket(const QString &message)
+{
+    if (m_done) {
+        return;
+    }
+    m_done = true;
+    m_requestActive = false;
+    emit failed(message.isEmpty() ? QStringLiteral("OpenAI WebSocket request failed.") : message);
+    emit settled();
+    if (m_webSocket && m_webSocket->state() != QAbstractSocket::UnconnectedState) {
+        m_webSocket->close();
+    }
 }
 
 void OpenaiResponsesAPI::handleEvent(const QString &eventName, const QByteArray &data)
@@ -100,47 +322,15 @@ void OpenaiResponsesAPI::handleEvent(const QString &eventName, const QByteArray 
     }
 }
 
-void OpenaiResponsesAPI::finishFromReply()
-{
-    if (!m_reply) {
-        return;
-    }
-
-    m_parser.finish();
-    const QByteArray rest = m_reply->readAll();
-    if (!rest.isEmpty()) {
-        m_responseBody.append(rest);
-        if (m_responseBody.size() > 4096) {
-            m_responseBody.truncate(4096);
-        }
-        m_parser.feed(rest);
-        m_parser.finish();
-    }
-
-    QNetworkReply *reply = m_reply;
-    const QString networkError = reply->error() != QNetworkReply::NoError
-        ? networkErrorText(reply, m_responseBody) : QString();
-    reply->deleteLater();
-    m_reply.clear();
-
-    if (!m_pendingError.isEmpty() || !networkError.isEmpty()) {
-        m_done = true;
-        emit failed(!m_pendingError.isEmpty() ? m_pendingError : networkError);
-        emit settled();
-        return;
-    }
-
-    completeIfNeeded();
-    emit settled();
-}
-
 void OpenaiResponsesAPI::completeIfNeeded()
 {
     if (m_done) {
         return;
     }
     m_done = true;
+    m_requestActive = false;
     emit completed(m_result);
+    emit settled();
 }
 
 void OpenaiResponsesAPI::appendReasoningSnapshot(const QString &text)

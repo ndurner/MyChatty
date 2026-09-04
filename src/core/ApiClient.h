@@ -21,12 +21,16 @@ public:
     ~ApiClient() override = default;
 
     virtual void send(const ChatRequest &request) = 0;
+    virtual bool supportsPersistentConnection() const;
+    virtual bool steer(const QString &text);
     virtual void cancel();
 
 signals:
     void textDelta(const QString &delta);
     void reasoningDelta(const QString &delta);
     void toolEvent(const QJsonObject &event);
+    void steeringAccepted(const QString &text);
+    void steeringFailed(const QString &text, const QString &message);
     void completed(const MyChatty::ChatResult &result);
     void failed(const QString &message);
     void settled();

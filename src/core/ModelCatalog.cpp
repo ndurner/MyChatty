@@ -5,6 +5,7 @@ namespace MyChatty {
 QList<ModelInfo> ModelCatalog::models()
 {
     return {
+        {"Astra", "GPT-6 Astra", "gpt-6-astra", ApiProvider::OpenAIResponses, "OpenAI", {}, true, true},
         {"5.6 Sol", "GPT-5.6 Sol", "gpt-5.6-sol", ApiProvider::OpenAIResponses, "OpenAI", {}, true, true},
         {"5.6 Terra", "GPT-5.6 Terra", "gpt-5.6-terra", ApiProvider::OpenAIResponses, "OpenAI", {}, true, true},
         {"5.6 Luna", "GPT-5.6 Luna", "gpt-5.6-luna", ApiProvider::OpenAIResponses, "OpenAI", {}, true, true},
@@ -166,6 +167,9 @@ QVariantList ModelCatalog::effortOptionsForModel(const ModelInfo &model)
     const QString apiModel = model.apiModel.trimmed().toLower();
 
     if (model.provider == ApiProvider::OpenAIResponses) {
+        if (apiModel == QStringLiteral("gpt-6-astra")) {
+            return {"Low", "Medium", "High", "Extra High", "Max"};
+        }
         if (apiModel == QStringLiteral("gpt-5.5-pro")) {
             return {"Medium", "High", "Extra High"};
         }
@@ -231,11 +235,20 @@ bool ModelCatalog::supportsProReasoning(const ModelInfo &model)
             || apiModel.startsWith(QStringLiteral("gpt-5.6-")));
 }
 
+bool ModelCatalog::supportsMidTurnSteering(const ModelInfo &model)
+{
+    return model.provider == ApiProvider::OpenAIResponses
+        && model.apiModel.compare(QStringLiteral("gpt-6-astra"), Qt::CaseInsensitive) == 0;
+}
+
 QString ModelCatalog::openAIReasoningEffort(const QString &effort)
 {
     const QString normalized = effort.trimmed().toLower();
-    if (normalized == "instant") {
+    if (normalized == "instant" || normalized == "low") {
         return "low";
+    }
+    if (normalized == "max") {
+        return "max";
     }
     if (normalized == "extra high") {
         return "xhigh";
@@ -267,6 +280,9 @@ QString ModelCatalog::reasoningEffort(const ModelInfo &model, const QString &eff
     const QString normalized = effort.trimmed().toLower();
 
     if (model.provider == ApiProvider::OpenAIResponses) {
+        if (apiModel == QStringLiteral("gpt-6-astra")) {
+            return openAIReasoningEffort(effort);
+        }
         if (apiModel == QStringLiteral("gpt-5.5-pro")) {
             if (normalized == QStringLiteral("extra high")) {
                 return QStringLiteral("xhigh");
@@ -355,10 +371,10 @@ QString ModelCatalog::reasoningEffort(const ModelInfo &model, const QString &eff
 QString ModelCatalog::textVerbosity(const QString &effort)
 {
     const QString normalized = effort.trimmed().toLower();
-    if (normalized == "instant") {
+    if (normalized == "instant" || normalized == "low") {
         return "low";
     }
-    if (normalized == "high" || normalized == "extra high" || normalized == "pro") {
+    if (normalized == "high" || normalized == "extra high" || normalized == "max" || normalized == "pro") {
         return "high";
     }
     return "medium";

@@ -26,6 +26,17 @@ void ApiClient::cancel()
     }
 }
 
+bool ApiClient::supportsPersistentConnection() const
+{
+    return false;
+}
+
+bool ApiClient::steer(const QString &text)
+{
+    Q_UNUSED(text);
+    return false;
+}
+
 QNetworkRequest ApiClient::jsonRequest(const QUrl &url, const QString &apiKey)
 {
     QNetworkRequest request(url);

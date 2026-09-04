@@ -315,6 +315,12 @@ bool ChatController::supportsProReasoning() const
         ModelCatalog::modelForProviderAndDisplayName(m_selectedProvider, m_selectedModel, m_selectedProviderCategory));
 }
 
+bool ChatController::supportsMidTurnSteering() const
+{
+    return ModelCatalog::supportsMidTurnSteering(
+        ModelCatalog::modelForProviderAndDisplayName(m_selectedProvider, m_selectedModel, m_selectedProviderCategory));
+}
+
 QString ChatController::selectorLabel() const
 {
     const QString mode = m_selectedReasoningMode.compare(QStringLiteral("Pro"), Qt::CaseInsensitive) == 0
@@ -454,13 +460,19 @@ void ChatController::setSelectedReasoningMode(const QString &value)
 
 int ChatController::queuedPromptCount() const
 {
-    return m_queuedUserPrompts.size();
+    return m_queuedUserPrompts.size() + m_pendingSteeringPrompts.size();
 }
 
 void ChatController::sendMessage(const QString &text)
 {
     if (m_busy) {
         if (!text.trimmed().isEmpty()) {
+            if (supportsMidTurnSteering() && m_client && m_client->steer(text)) {
+                m_pendingSteeringPrompts.append(text.trimmed());
+                emit queuedPromptsChanged();
+                setToast(QStringLiteral("Steering update sent."));
+                return;
+            }
             m_queuedUserPrompts.append(text);
             emit queuedPromptsChanged();
             setToast(QStringLiteral("Queued. Sends after the current reply."));
@@ -468,6 +480,49 @@ void ChatController::sendMessage(const QString &text)
         return;
     }
     sendUserMessage(text);
+}
+
+void ChatController::acceptSteeringPrompt(const QString &text)
+{
+    m_pendingSteeringPrompts.removeOne(text);
+    emit queuedPromptsChanged();
+
+    m_streamFlushTimer.stop();
+    ChatMessage *currentAssistant = assistantMessageAt(m_streamAssistantRow);
+    if (currentAssistant) {
+        currentAssistant->text += m_pendingTextDelta;
+        currentAssistant->reasoning += m_pendingReasoningDelta;
+        currentAssistant->streaming = false;
+        const bool empty = currentAssistant->text.trimmed().isEmpty()
+            && currentAssistant->reasoning.isEmpty() && currentAssistant->rawOutputItems.isEmpty();
+        m_messages.update(m_streamAssistantRow, *currentAssistant);
+        if (empty) {
+            m_messages.removeAfter(m_streamAssistantRow - 1);
+        }
+    }
+    m_pendingTextDelta.clear();
+    m_pendingReasoningDelta.clear();
+
+    ChatMessage user;
+    user.id = newId("msg");
+    user.role = QStringLiteral("user");
+    user.text = text;
+    // response.steer inherits the active response settings. A selector change
+    // made while that response runs applies to the next ordinary user turn.
+    user.reasoningEffort.clear();
+    user.createdAt = QDateTime::currentDateTimeUtc();
+    m_messages.append(user);
+    emit userMessageSubmitted(m_messages.rowCount() - 1);
+
+    ChatMessage assistant;
+    assistant.id = newId("msg");
+    assistant.role = QStringLiteral("assistant");
+    assistant.createdAt = QDateTime::currentDateTimeUtc();
+    assistant.streaming = true;
+    m_messages.append(assistant);
+    m_streamAssistantRow = m_messages.rowCount() - 1;
+    persistCurrentConversation();
+    setToast(QStringLiteral("Steering accepted."));
 }
 
 void ChatController::drainQueuedPrompt()
@@ -491,10 +546,15 @@ void ChatController::sendUserMessage(const QString &text)
 
     ensureCurrentConversationId();
 
+    if (supportsMidTurnSteering() && m_conversationBaseEffort.isEmpty()) {
+        m_conversationBaseEffort = m_selectedEffort;
+    }
+
     ChatMessage user;
     user.id = newId("msg");
     user.role = "user";
     user.text = text.trimmed();
+    user.reasoningEffort = m_selectedEffort;
     user.attachments = m_pendingAttachments;
     user.createdAt = QDateTime::currentDateTimeUtc();
     importAttachmentsToWorkspace(user.attachments);
@@ -647,6 +707,7 @@ ChatRequest ChatController::makeRequest() const
     request.history = m_messages.messages();
     request.model = ModelCatalog::modelForProviderAndDisplayName(m_selectedProvider, m_selectedModel, m_selectedProviderCategory);
     request.effort = m_selectedEffort;
+    request.baseEffort = m_conversationBaseEffort;
     request.reasoningMode = m_selectedReasoningMode;
     request.customInstructions = !m_conversationSystemPrompt.isEmpty()
         ? m_conversationSystemPrompt
@@ -667,9 +728,20 @@ void ChatController::beginRequest(const ChatRequest &request, int assistantRow, 
 {
     resetStreamBuffer();
     setBusy(true);
-    m_client = m_testClientFactory
-        ? m_testClientFactory(&m_network)
-        : protocolAdapter(request.model.provider).createClient(&m_network);
+    const bool canReuseClient = m_client && m_client->supportsPersistentConnection()
+        && m_hasClientProvider && m_clientProvider == request.model.provider;
+    if (canReuseClient) {
+        m_client->disconnect(this);
+    } else {
+        if (m_client) {
+            retireClient();
+        }
+        m_client = m_testClientFactory
+            ? m_testClientFactory(&m_network)
+            : protocolAdapter(request.model.provider).createClient(&m_network);
+        m_clientProvider = request.model.provider;
+        m_hasClientProvider = true;
+    }
 
     connect(m_client.get(), &ApiClient::textDelta, this, [this, assistantRow](const QString &delta) {
         queueTextDelta(assistantRow, delta);
@@ -680,6 +752,17 @@ void ChatController::beginRequest(const ChatRequest &request, int assistantRow, 
     connect(m_client.get(), &ApiClient::toolEvent, this, [this](const QJsonObject &event) {
         const QString type = event.value("type").toString("tool event");
         setToast(QStringLiteral("Tool event: %1").arg(type));
+    });
+    connect(m_client.get(), &ApiClient::steeringAccepted,
+            this, &ChatController::acceptSteeringPrompt);
+    connect(m_client.get(), &ApiClient::steeringFailed, this,
+            [this](const QString &text, const QString &message) {
+        m_pendingSteeringPrompts.removeOne(text);
+        if (!text.isEmpty()) {
+            m_queuedUserPrompts.append(text);
+        }
+        emit queuedPromptsChanged();
+        setToast(QStringLiteral("Steering failed; queued for the next turn: %1").arg(message));
     });
     connect(m_client.get(), &ApiClient::completed, this, [this, assistantRow, provider = request.model.provider, toolDepth](const ChatResult &result) {
         m_hasPendingCompletion = true;
@@ -700,6 +783,7 @@ void ChatController::beginRequest(const ChatRequest &request, int assistantRow, 
         setBusy(false);
         persistCurrentConversation();
         QObject *finishedClient = m_client.release();
+        m_hasClientProvider = false;
         if (finishedClient) {
             finishedClient->deleteLater();
         }
@@ -807,8 +891,9 @@ void ChatController::completePendingRequestIfReady()
         m_messages.update(assistantRow, *message);
     }
 
-    QObject *finishedClient = m_client.release();
-    if (finishedClient) {
+    if (m_client && !m_client->supportsPersistentConnection()) {
+        QObject *finishedClient = m_client.release();
+        m_hasClientProvider = false;
         finishedClient->deleteLater();
     }
     if (continueAfterToolCalls(result, provider, toolDepth)) {
@@ -833,6 +918,7 @@ void ChatController::resetStreamBuffer()
 void ChatController::retireClient()
 {
     ApiClient *client = m_client.release();
+    m_hasClientProvider = false;
     if (!client) {
         return;
     }
@@ -1031,12 +1117,13 @@ void ChatController::amendUserMessage(int row, const QString &text)
 
 void ChatController::forkConversation(int row)
 {
-    if (m_busy && m_client) {
+    if (m_client) {
         retireClient();
     }
     resetStreamBuffer();
     m_pendingToolApproval = {};
     m_queuedUserPrompts.clear();
+    m_pendingSteeringPrompts.clear();
     emit queuedPromptsChanged();
     setBusy(false);
 
@@ -1143,15 +1230,17 @@ void ChatController::importAttachmentsToWorkspace(const QList<Attachment> &attac
 
 void ChatController::newChat()
 {
-    if (m_busy && m_client) {
+    if (m_client) {
         retireClient();
     }
     resetStreamBuffer();
     m_pendingToolApproval = {};
     m_queuedUserPrompts.clear();
+    m_pendingSteeringPrompts.clear();
     emit queuedPromptsChanged();
     setBusy(false);
     m_currentConversationId.clear();
+    m_conversationBaseEffort.clear();
     m_conversationWebBrowserAlwaysApproved = false;
     m_conversationSystemPrompt.clear();
     m_messages.clear();
@@ -1163,14 +1252,15 @@ void ChatController::loadConversation(const QString &id)
 {
     for (const Conversation &conversation : m_conversations) {
         if (conversation.id == id) {
-            if (m_busy && m_client) {
+            if (m_client) {
                 retireClient();
                 setBusy(false);
             }
             resetStreamBuffer();
             m_pendingToolApproval = {};
-    m_queuedUserPrompts.clear();
-    emit queuedPromptsChanged();
+            m_queuedUserPrompts.clear();
+            m_pendingSteeringPrompts.clear();
+            emit queuedPromptsChanged();
             m_currentConversationId = conversation.id;
             m_conversationWebBrowserAlwaysApproved = conversation.webBrowserAlwaysApproved;
             m_conversationSystemPrompt = conversation.systemPrompt;
@@ -1180,6 +1270,8 @@ void ChatController::loadConversation(const QString &id)
                 ? ModelCatalog::modelForDisplayName(conversation.model).providerLabel
                 : conversation.provider;
             m_selectedEffort = conversation.effort;
+            m_conversationBaseEffort = conversation.baseEffort.isEmpty()
+                ? conversation.effort : conversation.baseEffort;
             m_selectedReasoningMode = conversation.reasoningMode;
             if (!supportsProReasoning()) {
                 m_selectedReasoningMode = QStringLiteral("Standard");
@@ -1314,6 +1406,7 @@ void ChatController::importConversation(const QUrl &url)
     conversation.model = m_selectedModel;
     conversation.providerCategory = m_selectedProviderCategory;
     conversation.effort = m_selectedEffort;
+    conversation.baseEffort = m_conversationBaseEffort;
     conversation.reasoningMode = m_selectedReasoningMode;
     conversation.systemPrompt = systemPrompt;
     conversation.createdAt = now;
@@ -1337,15 +1430,17 @@ void ChatController::clearToast()
 
 void ChatController::loadDemoConversation()
 {
-    if (m_busy && m_client) {
+    if (m_client) {
         retireClient();
     }
     resetStreamBuffer();
     m_pendingToolApproval = {};
     m_queuedUserPrompts.clear();
+    m_pendingSteeringPrompts.clear();
     emit queuedPromptsChanged();
     setBusy(false);
     m_currentConversationId.clear();
+    m_conversationBaseEffort.clear();
     m_conversationWebBrowserAlwaysApproved = false;
     m_conversationSystemPrompt.clear();
 
@@ -1401,6 +1496,7 @@ void ChatController::persistCurrentConversation()
     conversation.providerCategory = m_selectedProviderCategory;
     conversation.provider = m_selectedProvider;
     conversation.effort = m_selectedEffort;
+    conversation.baseEffort = m_conversationBaseEffort;
     conversation.reasoningMode = m_selectedReasoningMode;
     conversation.webBrowserAlwaysApproved = m_conversationWebBrowserAlwaysApproved;
     conversation.systemPrompt = m_conversationSystemPrompt;

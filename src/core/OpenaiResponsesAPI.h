@@ -1,7 +1,8 @@
 #pragma once
 
 #include "ApiClient.h"
-#include "SseParser.h"
+#include <QSet>
+#include <QWebSocket>
 
 namespace MyChatty {
 
@@ -12,20 +13,38 @@ public:
     explicit OpenaiResponsesAPI(QNetworkAccessManager *network, QObject *parent = nullptr);
 
     void send(const ChatRequest &request) override;
+    bool supportsPersistentConnection() const override;
+    bool steer(const QString &text) override;
+    void cancel() override;
 
 private slots:
     void handleEvent(const QString &eventName, const QByteArray &data);
-    void finishFromReply();
+    void handleWebSocketMessage(const QString &message);
 
 private:
     void completeIfNeeded();
     void absorbCompletedResponse(const QJsonObject &response);
     void appendReasoningSnapshot(const QString &text);
+    void ensureWebSocket(const QString &apiKey);
+    void sendPendingRequest();
+    QJsonObject requestEvent(const ChatRequest &request);
+    bool completedResponseNeedsToolContinuation(const QJsonObject &response);
+    bool sendPendingSteer();
+    void failWebSocket(const QString &message);
 
-    SseParser m_parser;
     ChatResult m_result;
-    QByteArray m_responseBody;
     QString m_pendingError;
+    std::unique_ptr<QWebSocket> m_webSocket;
+    QJsonObject m_pendingRequestEvent;
+    QString m_apiKey;
+    QString m_activeResponseId;
+    QString m_steeredToolParentId;
+    QSet<QString> m_steeredToolCallIds;
+    QStringList m_submittedSteers;
+    int m_steeredContinuationsPending = 0;
+    bool m_steerSent = false;
+    bool m_steeringSupported = false;
+    bool m_requestActive = false;
     bool m_done = false;
 };
 

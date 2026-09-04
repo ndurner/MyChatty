@@ -31,6 +31,7 @@ class ChatController : public QObject {
     Q_PROPERTY(QString selectedEffort READ selectedEffort WRITE setSelectedEffort NOTIFY selectedEffortChanged)
     Q_PROPERTY(QString selectedReasoningMode READ selectedReasoningMode WRITE setSelectedReasoningMode NOTIFY selectedReasoningModeChanged)
     Q_PROPERTY(bool supportsProReasoning READ supportsProReasoning NOTIFY selectedModelChanged)
+    Q_PROPERTY(bool supportsMidTurnSteering READ supportsMidTurnSteering NOTIFY selectedModelChanged)
     Q_PROPERTY(QString selectorLabel READ selectorLabel NOTIFY selectorLabelChanged)
     Q_PROPERTY(QString selectedMenuTitle READ selectedMenuTitle NOTIFY selectedModelChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
@@ -51,6 +52,7 @@ public:
     QString selectedEffort() const;
     QString selectedReasoningMode() const;
     bool supportsProReasoning() const;
+    bool supportsMidTurnSteering() const;
     QString selectorLabel() const;
     QString selectedMenuTitle() const;
     bool busy() const;
@@ -100,6 +102,7 @@ signals:
 private:
     void sendUserMessage(const QString &text);
     void drainQueuedPrompt();
+    void acceptSteeringPrompt(const QString &text);
     void setBusy(bool value);
     void normalizeSelectedEffort();
     void setToast(const QString &message);
@@ -155,11 +158,15 @@ private:
     QString m_selectedProviderCategory;
     QString m_selectedEffort = "Medium";
     QString m_selectedReasoningMode = "Standard";
+    QString m_conversationBaseEffort;
     bool m_busy = false;
     QString m_toast;
     QStringList m_queuedUserPrompts;
+    QStringList m_pendingSteeringPrompts;
     QNetworkAccessManager m_network;
     std::unique_ptr<ApiClient> m_client;
+    ApiProvider m_clientProvider = ApiProvider::OpenRouterChat;
+    bool m_hasClientProvider = false;
     std::function<std::unique_ptr<ApiClient>(QNetworkAccessManager *)> m_testClientFactory;
     SpeechService m_speech;
 

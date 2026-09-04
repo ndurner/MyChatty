@@ -31,6 +31,45 @@ public:
     void send(const ChatRequest &) override {}
 };
 
+class SteeringApiClientProbe : public ApiClient {
+public:
+    explicit SteeringApiClientProbe(QNetworkAccessManager *network, QObject *parent = nullptr)
+        : ApiClient(network, parent)
+    {
+    }
+
+    void send(const ChatRequest &) override {}
+    bool steer(const QString &text) override
+    {
+        QTimer::singleShot(0, this, [this, text]() { emit steeringAccepted(text.trimmed()); });
+        return true;
+    }
+};
+
+class PersistentApiClientProbe : public ApiClient {
+public:
+    inline static int instanceCount = 0;
+    inline static int sendCount = 0;
+
+    explicit PersistentApiClientProbe(QNetworkAccessManager *network, QObject *parent = nullptr)
+        : ApiClient(network, parent)
+    {
+        ++instanceCount;
+    }
+
+    bool supportsPersistentConnection() const override { return true; }
+    void send(const ChatRequest &) override
+    {
+        ++sendCount;
+        QTimer::singleShot(0, this, [this]() {
+            ChatResult result;
+            result.text = QStringLiteral("done");
+            emit completed(result);
+            emit settled();
+        });
+    }
+};
+
 namespace MyChatty {
 
 class ChatControllerTestAccess {
@@ -105,6 +144,22 @@ public:
             return std::unique_ptr<ApiClient>(new ApiClientProbe(network));
         };
     }
+
+    static void useSteeringProbeClient(ChatController &controller)
+    {
+        controller.m_testClientFactory = [](QNetworkAccessManager *network) {
+            return std::unique_ptr<ApiClient>(new SteeringApiClientProbe(network));
+        };
+    }
+
+    static void usePersistentProbeClient(ChatController &controller)
+    {
+        PersistentApiClientProbe::instanceCount = 0;
+        PersistentApiClientProbe::sendCount = 0;
+        controller.m_testClientFactory = [](QNetworkAccessManager *network) {
+            return std::unique_ptr<ApiClient>(new PersistentApiClientProbe(network));
+        };
+    }
 };
 
 } // namespace MyChatty
@@ -137,6 +192,10 @@ private slots:
 
     void modelCatalogContainsRequestedModels()
     {
+        const ModelInfo astra = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "Astra");
+        QCOMPARE(astra.apiModel, QString("gpt-6-astra"));
+        QVERIFY(ModelCatalog::supportsMidTurnSteering(astra));
+        QVERIFY(!ModelCatalog::supportsProReasoning(astra));
         QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenAI", "5.6 Sol").apiModel,
                  QString("gpt-5.6-sol"));
         QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenAI", "5.6 Terra").apiModel,
@@ -323,6 +382,11 @@ private slots:
             {"High", "high"},
             {"Extra High", "xhigh"},
         };
+        verify("OpenAI", "Astra", {{"Low", "low"},
+                                      {"Medium", "medium"},
+                                      {"High", "high"},
+                                      {"Extra High", "xhigh"},
+                                      {"Max", "max"}});
         for (const QString &model : {QStringLiteral("5.6 Sol"),
                                      QStringLiteral("5.6 Terra"),
                                      QStringLiteral("5.6 Luna"),
@@ -431,6 +495,110 @@ private slots:
         QVERIFY(payload.contains("reasoning"));
         QCOMPARE(payload.value("reasoning").toObject().value("effort").toString(), QString("high"));
         QVERIFY(payload.value("instructions").toString().contains("Be terse."));
+    }
+
+    void astraPayloadChangesEffortWithConfigurationUpdates()
+    {
+        ChatMessage firstUser;
+        firstUser.role = "user";
+        firstUser.text = "Plan the work.";
+        firstUser.reasoningEffort = "Low";
+        ChatMessage assistant;
+        assistant.role = "assistant";
+        assistant.text = "Here is the plan.";
+        ChatMessage secondUser;
+        secondUser.role = "user";
+        secondUser.text = "Now solve the difficult part.";
+        secondUser.reasoningEffort = "High";
+
+        ChatRequest request;
+        request.history = {firstUser, assistant, secondUser};
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "Astra");
+        request.effort = "High";
+        request.baseEffort = "Low";
+
+        const QJsonObject payload = buildOpenaiResponsesPayload(request);
+        QCOMPARE(payload.value("reasoning").toObject().value("effort").toString(), QString("low"));
+        const QJsonArray input = payload.value("input").toArray();
+        QCOMPARE(input.size(), 4);
+        QCOMPARE(input.at(2).toObject().value("type").toString(), QString("configuration_update"));
+        QCOMPARE(input.at(2).toObject().value("reasoning").toObject().value("effort").toString(),
+                 QString("high"));
+        QCOMPARE(input.at(3).toObject().value("role").toString(), QString("user"));
+    }
+
+    void astraWebSocketEventsMatchResponsesProtocol()
+    {
+        ChatMessage user;
+        user.role = "user";
+        user.text = "Draft a plan.";
+        user.reasoningEffort = "Medium";
+        ChatRequest request;
+        request.history = {user};
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "Astra");
+        request.effort = "Medium";
+        request.baseEffort = "Medium";
+        request.stream = true;
+
+        const QJsonObject create = buildOpenaiResponsesWebSocketEvent(request);
+        QCOMPARE(create.value("type").toString(), QString("response.create"));
+        QCOMPARE(create.value("model").toString(), QString("gpt-6-astra"));
+        QCOMPARE(create.value("stream_id").toString(), QString("main"));
+        QVERIFY(!create.contains("stream"));
+        QVERIFY(!create.contains("background"));
+
+        const QJsonObject steer = buildOpenaiSteerEvent("resp_1", "  Narrow the scope.  ");
+        QCOMPARE(steer.size(), 3);
+        QCOMPARE(steer.value("type").toString(), QString("response.steer"));
+        QCOMPARE(steer.value("previous_response_id").toString(), QString("resp_1"));
+        QCOMPARE(steer.value("input").toString(), QString("Narrow the scope."));
+    }
+
+    void everyOpenaiModelUsesTheResponsesWebSocketEnvelope()
+    {
+        ChatMessage user;
+        user.role = QStringLiteral("user");
+        user.text = QStringLiteral("Say hello.");
+        ChatRequest request;
+        request.history = {user};
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "5.6 Luna");
+        request.effort = QStringLiteral("Medium");
+
+        const QJsonObject event = buildOpenaiResponsesWebSocketEvent(request);
+        QCOMPARE(event.value("type").toString(), QString("response.create"));
+        QCOMPARE(event.value("model").toString(), QString("gpt-5.6-luna"));
+        QCOMPARE(event.value("stream_id").toString(), QString("main"));
+        QVERIFY(!event.contains("stream"));
+
+        OpenaiResponsesAPI client;
+        QVERIFY(client.supportsPersistentConnection());
+    }
+
+    void steeredToolContinuationSendsOnlyMatchingOutputs()
+    {
+        ChatMessage unrelated;
+        unrelated.role = QStringLiteral("user");
+        unrelated.text = QStringLiteral("full history must not be replayed");
+        ChatMessage firstOutput;
+        firstOutput.role = QStringLiteral("assistant");
+        firstOutput.rawOutputItems = QJsonArray{QJsonObject{
+            {"type", "function_call_output"}, {"call_id", "call_keep"}, {"output", "ok"}}};
+        ChatMessage secondOutput;
+        secondOutput.role = QStringLiteral("assistant");
+        secondOutput.rawOutputItems = QJsonArray{QJsonObject{
+            {"type", "function_call_output"}, {"call_id", "call_drop"}, {"output", "no"}}};
+        ChatRequest request;
+        request.history = {unrelated, firstOutput, secondOutput};
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "Astra");
+        request.effort = QStringLiteral("High");
+
+        const QJsonObject event = buildOpenaiResponsesToolContinuationEvent(
+            request, QStringLiteral("resp_parent"), {QStringLiteral("call_keep")});
+        QCOMPARE(event.value("previous_response_id").toString(), QString("resp_parent"));
+        QCOMPARE(event.value("stream_id").toString(), QString("main"));
+        const QJsonArray input = event.value("input").toArray();
+        QCOMPARE(input.size(), 1);
+        QCOMPARE(input.first().toObject().value("call_id").toString(), QString("call_keep"));
     }
 
     void responsesPayloadReplaysAllFunctionOutputs()
@@ -657,6 +825,52 @@ private slots:
         QVERIFY(messages.at(1).isUser());
         QCOMPARE(messages.at(1).text, QString("queued while busy"));
         QVERIFY(messages.at(2).streaming);
+    }
+
+    void astraSendWhileBusySteersCurrentResponse()
+    {
+        SettingsStore settings;
+        settings.setOpenAIKey(QStringLiteral("test-key"));
+        ChatController controller(&settings);
+        ChatControllerTestAccess::useSteeringProbeClient(controller);
+        controller.setSelectedProvider(QStringLiteral("OpenAI"));
+        controller.setSelectedModel(QStringLiteral("Astra"));
+
+        controller.sendMessage(QStringLiteral("Draft a plan."));
+        QVERIFY(controller.busy());
+        QCOMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 2);
+
+        controller.sendMessage(QStringLiteral("Keep it to one week."));
+        QCOMPARE(controller.queuedPromptCount(), 1);
+        QTRY_COMPARE(controller.queuedPromptCount(), 0);
+
+        const QList<ChatMessage> messages = ChatControllerTestAccess::messages(controller).messages();
+        QCOMPARE(messages.size(), 4);
+        QVERIFY(messages.at(0).isUser());
+        QVERIFY(messages.at(1).isAssistant());
+        QVERIFY(messages.at(2).isUser());
+        QCOMPARE(messages.at(2).text, QString("Keep it to one week."));
+        QVERIFY(messages.at(3).isAssistant());
+        QVERIFY(messages.at(3).streaming);
+        QVERIFY(controller.busy());
+    }
+
+    void persistentClientIsReusedAcrossConversationTurns()
+    {
+        SettingsStore settings;
+        settings.setOpenAIKey(QStringLiteral("test-key"));
+        ChatController controller(&settings);
+        ChatControllerTestAccess::usePersistentProbeClient(controller);
+        controller.setSelectedProvider(QStringLiteral("OpenAI"));
+        controller.setSelectedModel(QStringLiteral("5.6 Luna"));
+
+        controller.sendMessage(QStringLiteral("first"));
+        QTRY_VERIFY(!controller.busy());
+        controller.sendMessage(QStringLiteral("second"));
+        QTRY_VERIFY(!controller.busy());
+
+        QCOMPARE(PersistentApiClientProbe::instanceCount, 1);
+        QCOMPARE(PersistentApiClientProbe::sendCount, 2);
     }
 
     void newChatClearsQueuedPrompts()

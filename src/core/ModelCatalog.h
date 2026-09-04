@@ -41,6 +41,7 @@ public:
     static QVariantList effortOptionsForModel(const ModelInfo &model);
     static QString providerName(ApiProvider provider);
     static bool supportsProReasoning(const ModelInfo &model);
+    static bool supportsMidTurnSteering(const ModelInfo &model);
     static QString reasoningEffort(const ModelInfo &model, const QString &effort);
     static QString openAIReasoningEffort(const QString &effort);
     static QString openRouterReasoningEffort(const QString &effort);

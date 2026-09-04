@@ -22,6 +22,7 @@ static QJsonObject conversationToJson(const Conversation &conversation)
         {"model", conversation.model},
         {"providerCategory", conversation.providerCategory},
         {"effort", conversation.effort},
+        {"baseEffort", conversation.baseEffort},
         {"reasoningMode", conversation.reasoningMode},
         {"webBrowserAlwaysApproved", conversation.webBrowserAlwaysApproved},
         {"systemPrompt", conversation.systemPrompt},
@@ -43,6 +44,7 @@ static Conversation conversationFromJson(const QJsonObject &object)
         conversation.provider = ModelCatalog::modelForDisplayName(conversation.model).providerLabel;
     }
     conversation.effort = object.value("effort").toString("Medium");
+    conversation.baseEffort = object.value("baseEffort").toString();
     conversation.reasoningMode = object.value("reasoningMode").toString("Standard");
     conversation.webBrowserAlwaysApproved = object.value("webBrowserAlwaysApproved").toBool(false);
     conversation.systemPrompt = object.value("systemPrompt").toString();
