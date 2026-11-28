@@ -6,3 +6,4 @@ Following reports over misconduct, potential inclusion of the following provider
 * StreamLake
 * SiliconFlow
 * Venice
+* Blackfuel
