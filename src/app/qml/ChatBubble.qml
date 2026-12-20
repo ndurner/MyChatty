@@ -366,7 +366,9 @@ Item {
             }
 
             Rectangle {
-                visible: root.approval && root.approval.type === "open_web_page"
+                id: approvalBox
+                readonly property bool reviewing: !!root.approval && root.approval.type === "tool_review"
+                visible: reviewing || (!!root.approval && root.approval.type === "open_web_page")
                 width: parent.width
                 implicitHeight: approvalColumn.implicitHeight + 20
                 radius: 8
@@ -383,7 +385,11 @@ Item {
 
                     Text {
                         width: parent.width
-                        text: root.approval.status === "pending"
+                        textFormat: Text.PlainText
+                        text: approvalBox.reviewing
+                              ? (root.approval.status === "pending" ? "Allow " + root.approval.tool + "?"
+                                                                    : root.approval.tool + " " + root.approval.status)
+                              : root.approval.status === "pending"
                               ? "Allow Web Browser to open this URL?"
                               : "Web Browser access " + root.approval.status
                         color: "#4c3a00"
@@ -394,7 +400,8 @@ Item {
 
                     SelectableTextEdit {
                         width: parent.width
-                        text: root.approval.url || ""
+                        text: approvalBox.reviewing ? root.approval.reason + "\n\n" + root.approval.arguments
+                                                    : root.approval.url || ""
                         textFormat: TextEdit.PlainText
                         wrapMode: TextEdit.Wrap
                         readOnly: true
@@ -418,6 +425,7 @@ Item {
                             background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
                         }
                         Button {
+                            visible: !approvalBox.reviewing
                             text: "Always"
                             onClicked: controller.resolveToolApproval(root.index, "always")
                             background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }

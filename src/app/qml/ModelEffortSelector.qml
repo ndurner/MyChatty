@@ -12,7 +12,7 @@ Popup {
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     width: Math.min(300, parent ? parent.width - 72 : 300)
-    height: (page === "models" || page === "subcategories") ? 548 : 512
+    height: (page === "models" || page === "subcategories" || controller.effortOptions.length > 5) ? 548 : 512
     x: parent ? (parent.width - width) / 2 : 80
     y: 78
 
@@ -39,8 +39,12 @@ Popup {
                     anchors.left: parent.left
                     anchors.right: chevronWrap.left
                     anchors.verticalCenter: parent.verticalCenter
-                    text: controller.selectedProvider + " / " + controller.selectedMenuTitle
-                    font.pixelSize: 22
+                    textFormat: Text.PlainText
+                    readonly property bool stacked: controller.selectedProvider === "Anthropic" && controller.selectedMenuTitle.length > 0
+                    text: controller.selectedProviderDisplayName + (controller.selectedMenuTitle
+                          ? (stacked ? "\n" : " / ") + controller.selectedMenuTitle : "")
+                    maximumLineCount: stacked ? 2 : 1
+                    font.pixelSize: stacked ? 18 : 22
                     font.weight: Font.Bold
                     color: "#111111"
                     verticalAlignment: Text.AlignVCenter
@@ -200,8 +204,10 @@ Popup {
                             anchors.left: providerCheck.right
                             anchors.right: providerChevron.left
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.name
+                            text: modelData.displayName
                             font.pixelSize: 22
+                            fontSizeMode: Text.HorizontalFit
+                            minimumPixelSize: 17
                             color: "#111111"
                             verticalAlignment: Text.AlignVCenter
                             elide: Text.ElideRight
@@ -274,12 +280,20 @@ Popup {
                 width: parent.width
                 spacing: 5
                 Text {
-                    text: controller.selectedProvider
+                    text: controller.selectedProviderDisplayName
                     color: "#999999"
                     font.pixelSize: 18
                     leftPadding: 35
                     height: 38
                     verticalAlignment: Text.AlignVCenter
+                }
+                Text {
+                    width: parent.width
+                    visible: controller.selectedProvider === "Anthropic" && controller.modelOptions.length === 0
+                    text: "Save your Claude Platform connection in Settings to load models."
+                    color: "#595959"
+                    wrapMode: Text.Wrap
+                    font.pixelSize: 16
                 }
                 Repeater {
                     model: controller.modelOptions
@@ -318,7 +332,8 @@ Popup {
                                 anchors.left: modelCheck.right
                                 anchors.right: modelFlag.left
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: modelData.displayName
+                                text: modelData.provider === "Anthropic" ? modelData.menuTitle : modelData.displayName
+                                textFormat: Text.PlainText
                                 font.pixelSize: 20
                                 color: "#111111"
                                 verticalAlignment: Text.AlignVCenter

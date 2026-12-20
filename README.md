@@ -27,12 +27,12 @@ without duplicating request serialization or streaming parsing code.
 - Markdown rendering for assistant messages, including bold text, code fences,
   tables, links, and bare URLs.
 - Streaming responses
-- Two-level provider/model selector for OpenAI, OpenRouter, and NVIDIA.
+- Two-level provider/model selector for OpenAI, OpenRouter, NVIDIA, and Claude Platform.
 - Model catalog entries for GPT-6 Astra, GPT-5.6, GPT-5.5, GPT-5.4 mini,
   OpenRouter models, and live-tested NVIDIA NIM models.
 - OpenRouter provider pinning for region-specific GLM-5.3, Kimi K3, and
   GLM-5.3 Flash routes.
-- Settings for OpenAI, OpenRouter, NVIDIA, and Exa API keys plus Custom
+- Settings for OpenAI, OpenRouter, NVIDIA, Claude Platform, and Exa API keys plus Custom
   instructions.
 - Web search settings for provider-backed search and optional
   [Exa](https://exa.ai/) search.
@@ -74,7 +74,8 @@ The main build targets are:
   - `OPENAI_API_KEY` for OpenAI Responses and text-to-speech.
   - `OPENROUTER_API_KEY` for OpenRouter.
   - `NVIDIA_API_KEY` for NVIDIA NIM.
-  - `EXA_API_KEY` for OpenAI Exa MCP calls when using a private Exa key.
+  - `ANTHROPIC_API_KEY` for Anthropic Messages and compatible gateways.
+  - `EXA_API_KEY` for a private Exa key on OpenAI or Claude Platform.
 
 The app stores keys in `QSettings` through the Settings sheet. The CLI reads
 API keys from the same environment variables.
@@ -165,17 +166,75 @@ Useful options:
   `reasoning.mode`; OpenRouter selects its corresponding `-pro` model.
 - `--max-tokens 256`: caps output tokens.
 - `--instructions "..."`: adds custom instructions.
-- `--web-search`: enables web search for OpenAI and OpenRouter calls.
+- `--web-search`: enables web search on supported providers.
 - `--exa-search`: uses [Exa](https://exa.ai/) for web search instead of the
   provider/default search path.
 - `--json`: prints text, reasoning, raw output items, raw response, raw events,
   and usage as JSON.
-- `--no-stream`: disables streaming for chat-completions providers.
+- `--no-stream`: disables streaming for Chat Completions and Messages.
 - `--no-cache`: bypasses the CLI response cache.
 - `--code-interpreter`: advertises the local JavaScript tool in CLI requests.
 
 By default, live CLI responses are cached under the platform cache directory so
 repeat probes do not spend API credits unnecessarily.
+
+## Claude Platform
+
+Open **Settings → Claude Platform**. This connection uses the Anthropic
+Messages API and supports compatible gateways serving other models. The app defaults to [Claude Platform
+on AWS](https://docs.aws.amazon.com/claude-platform/latest/userguide/authentication.html)
+in Frankfurt (`https://aws-external-anthropic.eu-central-1.api.aws/v1`) with
+**Bearer token** authentication. Enter your API key and the **Workspace ID**
+from the AWS console's **Workspaces** page. The app sends
+`anthropic-workspace-id` on model discovery, messages and tool continuations.
+
+For another provider, set the base URL first. Changing it clears the workspace
+ID. Leave the ID blank unless your provider requires it. For direct Anthropic
+access use `https://api.anthropic.com/v1` and `x-api-key`. The app preserves
+path prefixes and appends `/v1` if omitted. Use HTTPS, or HTTP on loopback
+for local testing.
+
+**Save** loads the model list from `GET /v1/models` when the connection has
+a key and no cached models. Choose **Claude Platform** in the model selector to
+use the discovered models. **Refresh** updates an existing list. Save to
+keep the refreshed list. Changing the endpoint, credentials, workspace or
+authentication mode clears it. Opening the app makes no discovery request.
+The model selector uses each model's advertised
+[effort levels](https://platform.claude.com/docs/en/build-with-claude/effort).
+Default omits `output_config.effort`, including for models without metadata.
+
+Messages supports local JavaScript, the browser, screenshot tiles, text
+attachments, images and PDFs. With **Web Search** on, the app offers native
+search when discovery advertises it. Enable **Use Exa** for search through
+[Exa MCP](https://exa.ai/docs/reference/exa-mcp) even on gateways without
+native search. MyChatty sends the search query to Exa, then returns the
+result to the model. The optional Exa key goes only to Exa on this path.
+
+With **Claude Platform** selected, open **+ → Tool review** in the conversation.
+Each chat remembers its own choice. Changes take effect on the next turn.
+New chats start with review off unless you previously enabled the global
+safeguards setting. Enable review on endpoints supporting
+the [dangerous tool use beta](https://claude.com/docs/third-party/claude-desktop/gateway-auto-mode).
+The server may send tool arguments and conversation context to a reviewer.
+MyChatty waits for the completed response and matches each proposed local
+call by ID. Flagged, missing, ambiguous or unavailable reviews require a
+one-time decision. An unflagged verdict still respects local browser
+approval rules and the tools offered for the turn. Server-executed tools
+are under provider control. If an endpoint rejects the beta, the request
+fails without an automatic retry.
+
+Inspect a request offline with the CLI.
+
+```sh
+./build/bin/mychatty-cli --provider anthropic --model example-model \
+  --base-url https://gateway.example/v1 --bearer --safeguards \
+  --code-interpreter --web-search --exa-search --prompt "Find Qt docs" --dry-run
+```
+
+The standalone CLI defaults to `https://api.anthropic.com/v1`. It accepts `ANTHROPIC_API_KEY` or `--settings-keys`. Use `--workspace-id`
+to supply a workspace explicitly. With `--settings-keys`, the saved workspace
+applies only to the saved base URL. The CLI returns proposed
+tool calls and verdicts in `--json`. The app handles approval and execution.
 
 ## Local Tools
 

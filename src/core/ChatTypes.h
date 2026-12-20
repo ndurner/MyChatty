@@ -59,6 +59,10 @@ struct ChatRequest {
     QString customInstructions;
     QString apiKey;
     QString exaApiKey;
+    QString anthropicBaseUrl = QStringLiteral("https://api.anthropic.com/v1");
+    QString anthropicWorkspaceId;
+    bool anthropicBearer = false;
+    bool anthropicSafeguards = false;
     QString openRouterPdfEngine = QStringLiteral("cloudflare-ai");
     bool enableWebSearch = false;
     bool useExaSearch = false;
@@ -82,6 +86,7 @@ struct ToolCall {
     QString id;
     QString name;
     QJsonObject arguments;
+    QString reviewReason;
 };
 
 } // namespace MyChatty
@@ -94,6 +99,7 @@ QString newId(const QString &prefix);
 QString guessMimeType(const QString &path);
 QString fileNameFromUrl(const QUrl &url);
 
+QList<QJsonObject> localFunctionTools(const ChatRequest &request);
 QJsonObject buildOpenaiResponsesPayload(const ChatRequest &request);
 QJsonObject buildOpenaiResponsesWebSocketEvent(const ChatRequest &request);
 QJsonObject buildOpenaiResponsesToolContinuationEvent(const ChatRequest &request,

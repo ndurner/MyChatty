@@ -11,9 +11,10 @@ Popup {
     dim: false
     focus: true
     width: Math.min(330, parent ? parent.width - 28 : 330)
-    height: menuColumn.implicitHeight + 34
+    padding: 0
+    height: Math.min(menuColumn.implicitHeight + 34, parent ? parent.height - 44 : 680)
     x: 14
-    y: parent ? parent.height - height - 150 : 360
+    y: parent ? Math.max(22, parent.height - height - 150) : 360
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     background: Rectangle {
         color: "#f4f4f4"
@@ -22,167 +23,145 @@ Popup {
         border.width: 1
     }
 
-    Column {
-        id: menuColumn
-        anchors.fill: parent
-        anchors.margins: 17
-        spacing: 12
+    component PluginSwitch: Item {
+        id: control
+        required property string iconName
+        required property string text
+        property alias checked: toggle.checked
+        signal toggled()
+        width: parent.width
+        height: 54
+        Row {
+            anchors.fill: parent
+            spacing: 12
+            Rectangle {
+                width: 54
+                height: 54
+                radius: 27
+                color: control.iconName === "webSearch" ? "#e7f4ef" : "#e7e7e7"
+                AttachmentMenuIcon {
+                    anchors.centerIn: parent
+                    iconName: control.iconName
+                    stroke: control.iconName === "webSearch" ? "#0d3b34" : "#111111"
+                    accent: control.iconName === "webSearch" ? "#008f68" : "#111111"
+                }
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - 54 - toggle.width - 2 * parent.spacing
+                text: control.text
+                color: "#111111"
+                font.pixelSize: 20
+                minimumPixelSize: 16
+                fontSizeMode: Text.HorizontalFit
+                elide: Text.ElideRight
+            }
+            Switch {
+                id: toggle
+                anchors.verticalCenter: parent.verticalCenter
+                Accessible.name: control.text
+                onToggled: control.toggled()
+            }
+        }
+    }
 
-        AttachmentMenuRow {
-            label: "Camera"
-            iconName: "camera"
-            onClicked: {
-                root.close()
-                root.chooserRequested("camera")
+    contentItem: Flickable {
+        clip: true
+        contentHeight: menuColumn.implicitHeight + 34
+        boundsBehavior: Flickable.StopAtBounds
+
+        Column {
+            id: menuColumn
+            x: 17
+            y: 17
+            width: parent.width - 34
+            spacing: 12
+
+            AttachmentMenuRow {
+                label: "Camera"
+                iconName: "camera"
+                onClicked: {
+                    root.close()
+                    root.chooserRequested("camera")
+                }
             }
-        }
-        AttachmentMenuRow {
-            label: "Photos"
-            iconName: "photos"
-            onClicked: {
-                root.close()
-                root.chooserRequested("photos")
+            AttachmentMenuRow {
+                label: "Photos"
+                iconName: "photos"
+                onClicked: {
+                    root.close()
+                    root.chooserRequested("photos")
+                }
             }
-        }
-        AttachmentMenuRow {
-            label: "Files"
-            iconName: "files"
-            onClicked: {
-                root.close()
-                root.chooserRequested("files")
+            AttachmentMenuRow {
+                label: "Files"
+                iconName: "files"
+                onClicked: {
+                    root.close()
+                    root.chooserRequested("files")
+                }
             }
-        }
-        Text {
-            width: parent.width
-            text: "Plugins"
-            color: "#777777"
-            font.pixelSize: 15
-            font.weight: Font.Bold
-            leftPadding: 8
-        }
-        Button {
-            id: webSearchRow
-            height: 66
-            width: parent.width
-            padding: 0
-            background: Rectangle {
-                color: webSearchRow.down ? "#e5e5e5" : webSearchRow.hovered ? "#eeeeee" : "transparent"
+            Text {
+                width: parent.width
+                text: "Plugins"
+                color: "#777777"
+                font.pixelSize: 15
+                font.weight: Font.Bold
+                leftPadding: 8
+            }
+            PluginSwitch {
+                text: "Web Search"
+                iconName: "webSearch"
+                checked: root.store ? root.store.webSearchEnabled : false
+                onToggled: root.store.webSearchEnabled = checked
+            }
+            PluginSwitch {
+                text: "Code Interpreter"
+                iconName: "webBrowser"
+                checked: root.store ? root.store.javaScriptUseEnabled : false
+                onToggled: root.store.javaScriptUseEnabled = checked
+            }
+            PluginSwitch {
+                text: "Web Browser"
+                iconName: "plugins"
+                checked: root.store ? root.store.webBrowserEnabled : false
+                onToggled: root.store.webBrowserEnabled = checked
+            }
+            Rectangle {
+                visible: root.controller && root.controller.selectedProvider === "Anthropic"
+                width: parent.width
+                height: reviewColumn.implicitHeight + 24
+                color: "#ffffff"
                 radius: 18
-            }
-            contentItem: Row {
-                spacing: 20
-                anchors.verticalCenter: parent.verticalCenter
-                Rectangle {
-                    width: 54
-                    height: 54
-                    radius: 27
-                    color: webSearchRow.down ? "#d3e8e1" : webSearchRow.hovered ? "#dff1eb" : "#e7f4ef"
-                    AttachmentMenuIcon {
-                        anchors.centerIn: parent
-                        iconName: "webSearch"
-                        stroke: "#0d3b34"
-                        accent: "#008f68"
+                Column {
+                    id: reviewColumn
+                    x: 14
+                    y: 12
+                    width: parent.width - 28
+                    spacing: 4
+                    Row {
+                        width: parent.width + 14
+                        Text {
+                            width: parent.width - reviewSwitch.width
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "Tool review"
+                            font.pixelSize: 20
+                            font.weight: Font.DemiBold
+                            color: "#111111"
+                        }
+                        Switch {
+                            id: reviewSwitch
+                            Accessible.name: "Server-side tool review for this chat"
+                            checked: root.controller ? root.controller.anthropicSafeguards : false
+                            onToggled: root.controller.anthropicSafeguards = checked
+                        }
                     }
-                }
-                Text {
-                    width: parent.width - 142
-                    text: "Web Search"
-                    color: "#111111"
-                    font.pixelSize: 23
-                    anchors.verticalCenter: parent.verticalCenter
-                    elide: Text.ElideRight
-                }
-                Switch {
-                    anchors.verticalCenter: parent.verticalCenter
-                    checked: root.store ? root.store.webSearchEnabled : false
-                    onToggled: {
-                        if (root.store)
-                            root.store.webSearchEnabled = checked
-                    }
-                }
-            }
-        }
-        Button {
-            id: jsEngineRow
-            height: 66
-            width: parent.width
-            padding: 0
-            background: Rectangle {
-                color: jsEngineRow.down ? "#e5e5e5" : jsEngineRow.hovered ? "#eeeeee" : "transparent"
-                radius: 18
-            }
-            contentItem: Row {
-                spacing: 20
-                anchors.verticalCenter: parent.verticalCenter
-                Rectangle {
-                    width: 54
-                    height: 54
-                    radius: 27
-                    color: "#e7e7e7"
-                    AttachmentMenuIcon {
-                        anchors.centerIn: parent
-                        iconName: "webBrowser"
-                        stroke: "#111111"
-                        accent: "#111111"
-                    }
-                }
-                Text {
-                    width: parent.width - 142
-                    text: "Code Interpreter"
-                    color: "#111111"
-                    font.pixelSize: 23
-                    anchors.verticalCenter: parent.verticalCenter
-                    elide: Text.ElideRight
-                }
-                Switch {
-                    id: jsEngineSwitch
-                    anchors.verticalCenter: parent.verticalCenter
-                    checked: root.store ? root.store.javaScriptUseEnabled : false
-                    onToggled: {
-                        if (root.store)
-                            root.store.javaScriptUseEnabled = checked
-                    }
-                }
-            }
-        }
-        Button {
-            id: webBrowserRow
-            height: 66
-            width: parent.width
-            padding: 0
-            background: Rectangle {
-                color: webBrowserRow.down ? "#e5e5e5" : webBrowserRow.hovered ? "#eeeeee" : "transparent"
-                radius: 18
-            }
-            contentItem: Row {
-                spacing: 20
-                anchors.verticalCenter: parent.verticalCenter
-                Rectangle {
-                    width: 54
-                    height: 54
-                    radius: 27
-                    color: "#e7e7e7"
-                    AttachmentMenuIcon {
-                        anchors.centerIn: parent
-                        iconName: "plugins"
-                        stroke: "#111111"
-                        accent: "#111111"
-                    }
-                }
-                Text {
-                    width: parent.width - 142
-                    text: "Web Browser"
-                    color: "#111111"
-                    font.pixelSize: 23
-                    anchors.verticalCenter: parent.verticalCenter
-                    elide: Text.ElideRight
-                }
-                Switch {
-                    anchors.verticalCenter: parent.verticalCenter
-                    checked: root.store ? root.store.webBrowserEnabled : false
-                    onToggled: {
-                        if (root.store)
-                            root.store.webBrowserEnabled = checked
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.Wrap
+                        font.pixelSize: 14
+                        color: "#595959"
+                        text: "The server reviews tool calls in this chat. You decide on flagged or unreviewed calls."
                     }
                 }
             }

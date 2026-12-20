@@ -36,6 +36,14 @@ public:
     std::unique_ptr<ApiClient> createClient(QNetworkAccessManager *network) const override;
 };
 
+class AnthropicMessagesProtocolAdapter final : public ApiProtocolAdapter {
+public:
+    QJsonObject buildPayload(const ChatRequest &request) const override;
+    QList<ToolCall> extractToolCalls(const ChatResult &result) const override;
+    QJsonObject serializeToolOutput(const QString &callId, const QJsonObject &output) const override;
+    std::unique_ptr<ApiClient> createClient(QNetworkAccessManager *network) const override;
+};
+
 struct ProviderProfile {
     ApiProvider provider = ApiProvider::OpenAIResponses;
     QString endpoint;

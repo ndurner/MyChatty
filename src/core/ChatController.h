@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ApiClient.h"
+#include "ExaSearch.h"
 #include "ChatMessageModel.h"
 #include "ConversationStore.h"
 #include "SettingsStore.h"
@@ -26,6 +27,7 @@ class ChatController : public QObject {
     Q_PROPERTY(QVariantList modelOptions READ modelOptions NOTIFY selectedProviderChanged)
     Q_PROPERTY(QVariantList effortOptions READ effortOptions NOTIFY effortOptionsChanged)
     Q_PROPERTY(QString selectedProvider READ selectedProvider WRITE setSelectedProvider NOTIFY selectedProviderChanged)
+    Q_PROPERTY(QString selectedProviderDisplayName READ selectedProviderDisplayName NOTIFY selectedProviderChanged)
     Q_PROPERTY(QString selectedModel READ selectedModel WRITE setSelectedModel NOTIFY selectedModelChanged)
     Q_PROPERTY(QString selectedProviderCategory READ selectedProviderCategory NOTIFY selectedModelChanged)
     Q_PROPERTY(QString selectedEffort READ selectedEffort WRITE setSelectedEffort NOTIFY selectedEffortChanged)
@@ -34,6 +36,7 @@ class ChatController : public QObject {
     Q_PROPERTY(bool supportsMidTurnSteering READ supportsMidTurnSteering NOTIFY selectedModelChanged)
     Q_PROPERTY(QString selectorLabel READ selectorLabel NOTIFY selectorLabelChanged)
     Q_PROPERTY(QString selectedMenuTitle READ selectedMenuTitle NOTIFY selectedModelChanged)
+    Q_PROPERTY(bool anthropicSafeguards READ anthropicSafeguards WRITE setAnthropicSafeguards NOTIFY anthropicSafeguardsChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString toast READ toast NOTIFY toastChanged)
     Q_PROPERTY(int queuedPromptCount READ queuedPromptCount NOTIFY queuedPromptsChanged)
@@ -47,6 +50,7 @@ public:
     QVariantList modelOptions() const;
     QVariantList effortOptions() const;
     QString selectedProvider() const;
+    QString selectedProviderDisplayName() const;
     QString selectedModel() const;
     QString selectedProviderCategory() const;
     QString selectedEffort() const;
@@ -55,6 +59,8 @@ public:
     bool supportsMidTurnSteering() const;
     QString selectorLabel() const;
     QString selectedMenuTitle() const;
+    bool anthropicSafeguards() const { return m_anthropicSafeguards; }
+    void setAnthropicSafeguards(bool value);
     bool busy() const;
     QString toast() const;
     int queuedPromptCount() const;
@@ -92,6 +98,7 @@ signals:
     void effortOptionsChanged();
     void selectedReasoningModeChanged();
     void selectorLabelChanged();
+    void anthropicSafeguardsChanged();
     void busyChanged();
     void toastChanged();
     void queuedPromptsChanged();
@@ -107,6 +114,8 @@ private:
     void normalizeSelectedEffort();
     void setToast(const QString &message);
     ChatRequest makeRequest() const;
+    ModelInfo selectedModelInfo() const;
+    void refreshAnthropicOptions();
     void appendAssistantAndBeginRequest();
     void beginRequest(const ChatRequest &request, int assistantRow, int toolDepth);
     bool continueAfterToolCalls(const ChatResult &result, ApiProvider provider, int toolDepth);
@@ -139,11 +148,11 @@ private:
     };
 
     ToolBatch toolBatchForResult(const ChatResult &result, ApiProvider provider, int toolDepth) const;
-    bool processToolBatch(ToolBatch batch);
+    bool processToolBatch(ToolBatch batch, bool firstApproved = false);
     void appendToolOutputMessages(const ToolBatch &batch);
     void appendSyntheticCancellation(const QString &callId, ApiProvider provider);
     bool webApprovalRequired(const ToolCall &call, QString *verifiedProvenance = nullptr) const;
-    void requestWebApproval(ToolBatch batch, const ToolCall &call, const QString &verifiedProvenance);
+    void requestToolApproval(ToolBatch batch, const ToolCall &call, const QString &verifiedProvenance);
     void appendToolOutputsAndContinue(const ToolBatch &batch);
 
     friend class ChatControllerTestAccess;
@@ -163,7 +172,7 @@ private:
     QString m_toast;
     QStringList m_queuedUserPrompts;
     QStringList m_pendingSteeringPrompts;
-    QNetworkAccessManager m_network;
+    std::unique_ptr<QNetworkAccessManager> m_network = std::make_unique<QNetworkAccessManager>();
     std::unique_ptr<ApiClient> m_client;
     ApiProvider m_clientProvider = ApiProvider::OpenRouterChat;
     bool m_hasClientProvider = false;
@@ -180,7 +189,10 @@ private:
     ApiProvider m_pendingCompletionProvider = ApiProvider::OpenRouterChat;
     int m_pendingCompletionToolDepth = 0;
     PendingToolApproval m_pendingToolApproval;
+    ChatRequest m_turnRequest;
+    std::unique_ptr<ExaSearch> m_exaSearch;
     bool m_conversationWebBrowserAlwaysApproved = false;
+    bool m_anthropicSafeguards = false;
     QString m_conversationSystemPrompt;
 };
 

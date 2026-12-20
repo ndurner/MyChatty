@@ -1,8 +1,15 @@
 #include "SettingsStore.h"
 
+#include "AnthropicAPI.h"
+
+#include <QJsonDocument>
+#include <QNetworkReply>
+#include <QUrlQuery>
 #include <QSettings>
 
 namespace MyChatty {
+
+static const QString defaultMessagesUrl = QStringLiteral("https://aws-external-anthropic.eu-central-1.api.aws/v1");
 
 SettingsStore::SettingsStore(QObject *parent)
     : QObject(parent)
@@ -179,9 +186,173 @@ void SettingsStore::setPageScreenshotsEnabled(bool value)
     emit pageScreenshotsEnabledChanged();
 }
 
-void SettingsStore::save()
+void SettingsStore::setAnthropicBaseUrl(const QString &value)
+{
+    if (m_anthropicBaseUrl == value)
+        return;
+    m_anthropicBaseUrl = value;
+    if (!m_anthropicWorkspaceId.isEmpty()) {
+        m_anthropicWorkspaceId.clear();
+        emit anthropicWorkspaceIdChanged();
+    }
+    clearAnthropicModels();
+    emit anthropicBaseUrlChanged();
+}
+
+void SettingsStore::setAnthropicKey(const QString &value)
+{
+    if (m_anthropicKey == value)
+        return;
+    m_anthropicKey = value;
+    clearAnthropicModels();
+    emit anthropicKeyChanged();
+}
+
+void SettingsStore::setAnthropicWorkspaceId(const QString &value)
+{
+    if (m_anthropicWorkspaceId == value)
+        return;
+    m_anthropicWorkspaceId = value;
+    clearAnthropicModels();
+    emit anthropicWorkspaceIdChanged();
+}
+
+bool SettingsStore::anthropicWorkspaceRequired() const
+{
+    const auto host = QUrl(m_anthropicBaseUrl.trimmed()).host();
+    return host.startsWith("aws-external-anthropic.") && host.endsWith(".api.aws");
+}
+
+void SettingsStore::setAnthropicBearer(bool value)
+{
+    if (m_anthropicBearer == value)
+        return;
+    m_anthropicBearer = value;
+    clearAnthropicModels();
+    emit anthropicBearerChanged();
+}
+
+void SettingsStore::clearAnthropicModels()
+{
+    if (m_discovery) {
+        m_discovery->deleteLater();
+        m_discovery = nullptr;
+    }
+    m_saveDiscoveredModels = false;
+    m_discoveryStatus.clear();
+    m_anthropicModels = {};
+    emit discoveryChanged();
+    emit anthropicModelsChanged();
+}
+
+QNetworkAccessManager *SettingsStore::createDiscoveryNetwork()
+{
+    return new QNetworkAccessManager(this);
+}
+
+void SettingsStore::discoverAnthropicModels()
+{
+    if (discovering())
+        return;
+    if (anthropicWorkspaceRequired() && m_anthropicWorkspaceId.trimmed().isEmpty()) {
+        m_discoveryStatus = "Enter the workspace ID from Claude Platform on AWS.";
+        m_saveDiscoveredModels = false;
+        emit discoveryChanged();
+        emit discoveryFinished(false);
+        return;
+    }
+    m_pages = {};
+    m_modelIds.clear();
+    m_cursors.clear();
+    m_discovery = createDiscoveryNetwork();
+    m_discoveryStatus = "Fetching models…";
+    emit discoveryChanged();
+    fetchAnthropicPage({});
+}
+
+void SettingsStore::fetchAnthropicPage(const QString &cursor)
+{
+    ChatRequest request;
+    request.anthropicBaseUrl = m_anthropicBaseUrl;
+    request.anthropicWorkspaceId = m_anthropicWorkspaceId;
+    request.anthropicBearer = m_anthropicBearer;
+    request.apiKey = m_anthropicKey;
+    auto req = AnthropicAPI::networkRequest(request, true);
+    if (!req.url().isValid() || request.apiKey.trimmed().isEmpty()) {
+        m_discoveryStatus = "Check the base URL, API key and optional workspace ID.";
+        m_discovery->deleteLater();
+        m_discovery = nullptr;
+        m_saveDiscoveredModels = false;
+        emit discoveryChanged();
+        emit discoveryFinished(false);
+        return;
+    }
+    if (!cursor.isEmpty()) {
+        QUrl url = req.url();
+        QUrlQuery query;
+        query.addQueryItem("after_id", cursor);
+        url.setQuery(query);
+        req.setUrl(url);
+    }
+    req.setTransferTimeout(30000);
+    auto *reply = m_discovery->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        if (reply->manager() != m_discovery)
+            return;
+        bool success = false;
+        const auto page = QJsonDocument::fromJson(reply->readAll()).object();
+        if (reply->error() != QNetworkReply::NoError
+            || reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200
+            || !page.value("data").isArray()) {
+            m_discoveryStatus = page.value("error").toObject().value("message").toString(
+                QStringLiteral("Could not load models (HTTP %1). Check the connection settings.")
+                    .arg(reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()));
+        } else {
+            for (const auto &value : page.value("data").toArray()) {
+                const auto row = value.toObject();
+                const QString id = row.value("id").toString().trimmed();
+                if (!id.isEmpty() && !m_modelIds.contains(id)) {
+                    m_modelIds.insert(id);
+                    m_pages.append(QJsonObject{{"id", id}, {"display_name", row.value("display_name")},
+                                                {"capabilities", row.value("capabilities")}});
+                }
+            }
+            if (page.value("has_more").toBool()) {
+                const QString next = page.value("last_id").toString();
+                if (!next.isEmpty() && !m_cursors.contains(next) && m_cursors.size() < 100) {
+                    m_cursors.insert(next);
+                    fetchAnthropicPage(next);
+                    return;
+                }
+                m_discoveryStatus = "Invalid model pagination. Previous list retained.";
+            } else if (m_pages.isEmpty()) {
+                m_discoveryStatus = "No models returned. Check your workspace and access.";
+            } else {
+                success = true;
+                m_anthropicModels = m_pages;
+                if (m_saveDiscoveredModels)
+                    QSettings().setValue("anthropicModels", QJsonDocument(m_anthropicModels).toJson(QJsonDocument::Compact));
+                m_discoveryStatus.clear();
+                emit anthropicModelsChanged();
+            }
+        }
+        m_discovery->deleteLater();
+        m_discovery = nullptr;
+        m_saveDiscoveredModels = false;
+        emit discoveryChanged();
+        emit discoveryFinished(success);
+    });
+}
+
+void SettingsStore::save(bool loadModels)
 {
     QSettings settings;
+    settings.setValue("anthropicBaseUrl", m_anthropicBaseUrl);
+    settings.setValue("anthropicKey", m_anthropicKey);
+    settings.setValue("anthropicWorkspaceId", m_anthropicWorkspaceId.trimmed());
+    settings.setValue("anthropicBearer", m_anthropicBearer);
+    settings.setValue("anthropicModels", QJsonDocument(m_anthropicModels).toJson(QJsonDocument::Compact));
     settings.setValue("openAIKey", m_openAIKey);
     settings.setValue("openRouterKey", m_openRouterKey);
     settings.setValue("nvidiaKey", m_nvidiaKey);
@@ -194,11 +365,31 @@ void SettingsStore::save()
     settings.setValue("webBrowserEnabled", m_webBrowserEnabled);
     settings.setValue("webBrowserAlwaysApproved", m_webBrowserAlwaysApproved);
     settings.setValue("pageScreenshotsEnabled", m_pageScreenshotsEnabled);
+    if (loadModels && !discovering() && m_anthropicModels.isEmpty() && !m_anthropicKey.trimmed().isEmpty()) {
+        m_saveDiscoveredModels = true;
+        discoverAnthropicModels();
+    }
 }
 
 void SettingsStore::reload()
 {
     QSettings settings;
+    clearAnthropicModels();
+    m_anthropicKey = settings.value("anthropicKey", QString()).toString();
+    m_anthropicWorkspaceId = settings.value("anthropicWorkspaceId").toString();
+    m_anthropicBaseUrl = settings.value("anthropicBaseUrl").toString();
+    // Upgrade the old default only when there are no credentials to redirect.
+    if (m_anthropicKey.trimmed().isEmpty() && m_anthropicWorkspaceId.trimmed().isEmpty()
+        && (m_anthropicBaseUrl.isEmpty() || m_anthropicBaseUrl == "https://api.anthropic.com/v1")) {
+        m_anthropicBaseUrl = defaultMessagesUrl;
+        m_anthropicBearer = true;
+    } else {
+        if (m_anthropicBaseUrl.isEmpty())
+            m_anthropicBaseUrl = ChatRequest{}.anthropicBaseUrl;
+        m_anthropicBearer = settings.value("anthropicBearer", anthropicWorkspaceRequired()).toBool();
+    }
+    m_defaultAnthropicSafeguards = settings.value("anthropicSafeguards", false).toBool();
+    m_anthropicModels = QJsonDocument::fromJson(settings.value("anthropicModels").toByteArray()).array();
     m_openAIKey = settings.value("openAIKey").toString();
     m_openRouterKey = settings.value("openRouterKey").toString();
     m_nvidiaKey = settings.value("nvidiaKey").toString();
@@ -214,6 +405,11 @@ void SettingsStore::reload()
     m_webBrowserEnabled = settings.value("webBrowserEnabled", false).toBool();
     m_webBrowserAlwaysApproved = settings.value("webBrowserAlwaysApproved", false).toBool();
     m_pageScreenshotsEnabled = settings.value("pageScreenshotsEnabled", false).toBool();
+    emit anthropicBaseUrlChanged();
+    emit anthropicWorkspaceIdChanged();
+    emit anthropicKeyChanged();
+    emit anthropicBearerChanged();
+    emit anthropicModelsChanged();
     emit openAIKeyChanged();
     emit openRouterKeyChanged();
     emit nvidiaKeyChanged();

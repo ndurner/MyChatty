@@ -188,7 +188,9 @@ static void collectWebSearchUrls(const QJsonValue &value, QSet<QString> &urls)
         return;
     }
     const QJsonObject object = value.toObject();
-    if (isWebSearchLikeObject(object)) {
+    if (object.value("type") == "tool_use")
+        return; // A proposed search is not a verified search result.
+    if (object.value("type") == "web_search_tool_result" || isWebSearchLikeObject(object)) {
         collectUrlFields(object, urls);
         return;
     }
@@ -237,6 +239,10 @@ ChatController::ChatController(SettingsStore *settings, QObject *parent)
     : QObject(parent)
     , m_settings(settings)
 {
+    if (m_settings) {
+        connect(m_settings, &SettingsStore::anthropicModelsChanged, this, &ChatController::refreshAnthropicOptions);
+        m_anthropicSafeguards = m_settings->defaultAnthropicSafeguards();
+    }
     m_streamFlushTimer.setInterval(24);
     connect(&m_streamFlushTimer, &QTimer::timeout, this, &ChatController::flushStreamDeltas);
     refreshRecents();
@@ -275,13 +281,55 @@ QVariantList ChatController::providerOptions() const
 
 QVariantList ChatController::modelOptions() const
 {
-    return ModelCatalog::modelOptionsForProvider(m_selectedProvider);
+    if (m_selectedProvider != "Anthropic" || !m_settings)
+        return ModelCatalog::modelOptionsForProvider(m_selectedProvider);
+    QVariantList options;
+    QSet<QString> seen;
+    for (const auto &row : m_settings->anthropicModels()) {
+        const auto obj = row.toObject();
+        const auto model = ModelCatalog::anthropicModel(obj.value("id").toString(), obj);
+        if (model.apiModel.isEmpty() || seen.contains(model.apiModel))
+            continue;
+        seen.insert(model.apiModel);
+        options.append(QVariantMap{{"displayName", model.displayName}, {"menuTitle", model.menuTitle},
+                                   {"apiModel", model.apiModel}, {"provider", model.providerLabel},
+                                   {"supportsImages", model.supportsImages}, {"supportsFiles", model.supportsFiles},
+                                   {"countryFlag", QString()}, {"providerCategories", QVariantList{}}});
+    }
+    return options;
+}
+
+ModelInfo ChatController::selectedModelInfo() const
+{
+    if (m_selectedProvider == "Anthropic" && m_settings) {
+        for (const auto &row : m_settings->anthropicModels()) {
+            if (row.toObject().value("id") == m_selectedModel)
+                return ModelCatalog::anthropicModel(m_selectedModel, row.toObject());
+        }
+    }
+    return ModelCatalog::modelForProviderAndDisplayName(m_selectedProvider, m_selectedModel, m_selectedProviderCategory);
+}
+
+void ChatController::refreshAnthropicOptions()
+{
+    if (m_selectedProvider != "Anthropic")
+        return;
+    const auto options = modelOptions();
+    const bool found = std::any_of(options.begin(), options.end(), [this](const QVariant &row) {
+        return row.toMap().value("apiModel").toString() == m_selectedModel;
+    });
+    if (!found)
+        m_selectedModel = options.value(0).toMap().value("apiModel").toString();
+    normalizeSelectedEffort();
+    emit selectedProviderChanged();
+    emit selectedModelChanged();
+    emit effortOptionsChanged();
+    emit selectorLabelChanged();
 }
 
 QVariantList ChatController::effortOptions() const
 {
-    return ModelCatalog::effortOptionsForModel(
-        ModelCatalog::modelForProviderAndDisplayName(m_selectedProvider, m_selectedModel, m_selectedProviderCategory));
+    return ModelCatalog::effortOptionsForModel(selectedModelInfo());
 }
 
 QString ChatController::selectedModel() const
@@ -299,6 +347,11 @@ QString ChatController::selectedProvider() const
     return m_selectedProvider;
 }
 
+QString ChatController::selectedProviderDisplayName() const
+{
+    return ModelCatalog::providerDisplayName(m_selectedProvider);
+}
+
 QString ChatController::selectedEffort() const
 {
     return m_selectedEffort;
@@ -311,18 +364,22 @@ QString ChatController::selectedReasoningMode() const
 
 bool ChatController::supportsProReasoning() const
 {
-    return ModelCatalog::supportsProReasoning(
-        ModelCatalog::modelForProviderAndDisplayName(m_selectedProvider, m_selectedModel, m_selectedProviderCategory));
+    return ModelCatalog::supportsProReasoning(selectedModelInfo());
 }
 
 bool ChatController::supportsMidTurnSteering() const
 {
-    return ModelCatalog::supportsMidTurnSteering(
-        ModelCatalog::modelForProviderAndDisplayName(m_selectedProvider, m_selectedModel, m_selectedProviderCategory));
+    return ModelCatalog::supportsMidTurnSteering(selectedModelInfo());
 }
 
 QString ChatController::selectorLabel() const
 {
+    if (m_selectedProvider == "Anthropic") {
+        const auto name = selectedMenuTitle();
+        if (name.isEmpty())
+            return selectedProviderDisplayName();
+        return m_selectedEffort == "Default" ? name : name + " " + m_selectedEffort;
+    }
     const QString mode = m_selectedReasoningMode.compare(QStringLiteral("Pro"), Qt::CaseInsensitive) == 0
         ? QStringLiteral(" Pro")
         : QString();
@@ -334,11 +391,20 @@ QString ChatController::selectorLabel() const
 
 QString ChatController::selectedMenuTitle() const
 {
-    const QString title = ModelCatalog::modelForProviderAndDisplayName(
-        m_selectedProvider, m_selectedModel, m_selectedProviderCategory).menuTitle;
+    const QString title = selectedModelInfo().menuTitle;
     return m_selectedProviderCategory.isEmpty()
         ? title
         : QStringLiteral("%1 (%2)").arg(title, m_selectedProviderCategory);
+}
+
+void ChatController::setAnthropicSafeguards(bool value)
+{
+    if (m_anthropicSafeguards == value)
+        return;
+    m_anthropicSafeguards = value;
+    emit anthropicSafeguardsChanged();
+    if (!m_currentConversationId.isEmpty() && !m_busy)
+        persistCurrentConversation();
 }
 
 bool ChatController::busy() const
@@ -391,7 +457,7 @@ void ChatController::setSelectedProvider(const QString &value)
         return;
     }
     m_selectedProvider = value;
-    const QVariantList options = ModelCatalog::modelOptionsForProvider(m_selectedProvider);
+    const QVariantList options = modelOptions();
     bool hasSelectedModel = false;
     for (const QVariant &option : options) {
         const QVariantMap row = option.toMap();
@@ -400,8 +466,8 @@ void ChatController::setSelectedProvider(const QString &value)
             break;
         }
     }
-    if (!hasSelectedModel && !options.isEmpty()) {
-        m_selectedModel = options.first().toMap().value(QStringLiteral("displayName")).toString();
+    if (!hasSelectedModel) {
+        m_selectedModel = options.value(0).toMap().value(QStringLiteral("displayName")).toString();
         m_selectedProviderCategory.clear();
         emit selectedModelChanged();
     }
@@ -587,13 +653,13 @@ void ChatController::abortActiveRequest()
     resetStreamBuffer();
 
     if (approval.active) {
-        // A web-page approval prompt was outstanding: cancel it, keep the tool
+        // Cancel a pending approval or search, keep the tool
         // outputs that were really produced, and record every call that never
         // ran as cancelled so the transcript stays protocol-valid.
         const QList<ChatMessage> &messages = m_messages.messages();
         for (int row = 0; row < messages.size(); ++row) {
             ChatMessage message = messages.at(row);
-            if (message.approval.value(QStringLiteral("id")).toString() != approval.approvalId) {
+            if (approval.approvalId.isEmpty() || message.approval.value(QStringLiteral("id")).toString() != approval.approvalId) {
                 continue;
             }
             QJsonObject entry = message.approval;
@@ -691,7 +757,7 @@ void ChatController::appendAssistantAndBeginRequest()
 
     if (request.apiKey.trimmed().isEmpty()) {
         assistant.text = QStringLiteral("Missing %1 API key. Add it in Settings.")
-                             .arg(ModelCatalog::providerName(request.model.provider));
+                             .arg(ModelCatalog::providerDisplayName(request.model.providerLabel));
         assistant.streaming = false;
         m_messages.update(assistantRow, assistant);
         persistCurrentConversation();
@@ -705,7 +771,7 @@ ChatRequest ChatController::makeRequest() const
 {
     ChatRequest request;
     request.history = m_messages.messages();
-    request.model = ModelCatalog::modelForProviderAndDisplayName(m_selectedProvider, m_selectedModel, m_selectedProviderCategory);
+    request.model = selectedModelInfo();
     request.effort = m_selectedEffort;
     request.baseEffort = m_conversationBaseEffort;
     request.reasoningMode = m_selectedReasoningMode;
@@ -713,6 +779,12 @@ ChatRequest ChatController::makeRequest() const
         ? m_conversationSystemPrompt
         : (m_settings ? m_settings->customInstructions() : QString());
     request.apiKey = apiKeyForModel(request.model);
+    if (request.model.provider == ApiProvider::AnthropicMessages && m_settings) {
+        request.anthropicBaseUrl = m_settings->anthropicBaseUrl();
+        request.anthropicWorkspaceId = m_settings->anthropicWorkspaceId();
+        request.anthropicBearer = m_settings->anthropicBearer();
+        request.anthropicSafeguards = m_anthropicSafeguards;
+    }
     request.exaApiKey = m_settings ? m_settings->exaKey() : QString();
     request.openRouterPdfEngine = m_settings ? m_settings->openRouterPdfEngine() : QStringLiteral("cloudflare-ai");
     request.enableWebSearch = !m_settings || m_settings->webSearchEnabled();
@@ -737,8 +809,8 @@ void ChatController::beginRequest(const ChatRequest &request, int assistantRow, 
             retireClient();
         }
         m_client = m_testClientFactory
-            ? m_testClientFactory(&m_network)
-            : protocolAdapter(request.model.provider).createClient(&m_network);
+            ? m_testClientFactory(m_network.get())
+            : protocolAdapter(request.model.provider).createClient(m_network.get());
         m_clientProvider = request.model.provider;
         m_hasClientProvider = true;
     }
@@ -790,6 +862,9 @@ void ChatController::beginRequest(const ChatRequest &request, int assistantRow, 
         drainQueuedPrompt();
     });
 
+    // Keep the advertised tools, endpoint and review policy fixed across continuations.
+    m_turnRequest = request;
+    m_turnRequest.history.clear();
     m_client->send(request);
 }
 
@@ -917,6 +992,7 @@ void ChatController::resetStreamBuffer()
 
 void ChatController::retireClient()
 {
+    m_exaSearch.reset();
     ApiClient *client = m_client.release();
     m_hasClientProvider = false;
     if (!client) {
@@ -946,7 +1022,7 @@ ChatController::ToolBatch ChatController::toolBatchForResult(const ChatResult &r
     return batch;
 }
 
-bool ChatController::processToolBatch(ToolBatch batch)
+bool ChatController::processToolBatch(ToolBatch batch, bool firstApproved)
 {
     if (batch.remainingCalls.isEmpty() && batch.completedOutputs.isEmpty()) {
         return false;
@@ -954,10 +1030,43 @@ bool ChatController::processToolBatch(ToolBatch batch)
 
     ToolExecutor executor(m_settings, m_currentConversationId);
     while (!batch.remainingCalls.isEmpty()) {
-        const ToolCall call = batch.remainingCalls.takeFirst();
+        ToolCall call = batch.remainingCalls.takeFirst();
+        const bool approved = std::exchange(firstApproved, false);
+        if (batch.provider == ApiProvider::AnthropicMessages) {
+            const auto tools = localFunctionTools(m_turnRequest);
+            const bool offered = std::any_of(tools.begin(), tools.end(), [&](const QJsonObject &tool) {
+                return tool.value("name") == call.name;
+            });
+            if (!offered) {
+                batch.completedOutputs.append(protocolAdapter(batch.provider).serializeToolOutput(call.id,
+                    {{"success", false}, {"error", "Tool was not enabled for this request."}}));
+                continue;
+            }
+            if (!m_turnRequest.anthropicSafeguards)
+                call.reviewReason.clear();
+        }
         QString verifiedProvenance;
-        if (webApprovalRequired(call, &verifiedProvenance)) {
-            requestWebApproval(std::move(batch), call, verifiedProvenance);
+        if (!approved && (webApprovalRequired(call, &verifiedProvenance) || !call.reviewReason.isEmpty())) {
+            requestToolApproval(std::move(batch), call, verifiedProvenance);
+            return true;
+        }
+        if (batch.provider == ApiProvider::AnthropicMessages && call.name == "web_search_exa") {
+            const QString query = call.arguments.value("query").toString().trimmed();
+            if (query.isEmpty()) {
+                batch.completedOutputs.append(protocolAdapter(batch.provider).serializeToolOutput(call.id,
+                    {{"success", false}, {"error", "Exa requires a query."}}));
+                continue;
+            }
+            m_pendingToolApproval = {true, {}, call, std::move(batch)};
+            m_exaSearch = std::make_unique<ExaSearch>(m_network.get());
+            connect(m_exaSearch.get(), &ExaSearch::finished, this, [this](const QJsonObject &output) {
+                m_exaSearch.release()->deleteLater();
+                auto pending = std::exchange(m_pendingToolApproval, {});
+                pending.batch.completedOutputs.append(protocolAdapter(pending.batch.provider)
+                    .serializeToolOutput(pending.call.id, output));
+                processToolBatch(std::move(pending.batch));
+            });
+            m_exaSearch->start(query, m_turnRequest.exaApiKey);
             return true;
         }
         const QJsonObject output = executor.execute(call.name, call.arguments);
@@ -985,7 +1094,7 @@ bool ChatController::webApprovalRequired(const ToolCall &call, QString *verified
     return !globallyApproved && !m_conversationWebBrowserAlwaysApproved;
 }
 
-void ChatController::requestWebApproval(ToolBatch batch, const ToolCall &call, const QString &verifiedProvenance)
+void ChatController::requestToolApproval(ToolBatch batch, const ToolCall &call, const QString &verifiedProvenance)
 {
     m_pendingToolApproval = {};
     m_pendingToolApproval.active = true;
@@ -1006,9 +1115,15 @@ void ChatController::requestWebApproval(ToolBatch batch, const ToolCall &call, c
         {QStringLiteral("host"), url.host().toLower()},
         {QStringLiteral("verified_provenance"), verifiedProvenance},
     };
+    if (!call.reviewReason.isEmpty()) {
+        approvalMessage.approval["type"] = "tool_review";
+        approvalMessage.approval["tool"] = call.name;
+        approvalMessage.approval["reason"] = call.reviewReason;
+        approvalMessage.approval["arguments"] = QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Indented));
+    }
     m_messages.append(approvalMessage);
     emit toolApprovalRequested(m_messages.rowCount() - 1);
-    setToast(QStringLiteral("Web Browser approval needed."));
+    setToast(QStringLiteral("Tool approval needed."));
 }
 
 void ChatController::appendToolOutputMessages(const ToolBatch &batch)
@@ -1052,7 +1167,9 @@ void ChatController::appendToolOutputsAndContinue(const ToolBatch &batch)
     m_messages.append(assistant);
     const int assistantRow = m_messages.rowCount() - 1;
 
-    beginRequest(makeRequest(), assistantRow, batch.depth + 1);
+    auto next = batch.provider == ApiProvider::AnthropicMessages ? m_turnRequest : makeRequest();
+    next.history = m_messages.messages();
+    beginRequest(next, assistantRow, batch.depth + 1);
 }
 
 void ChatController::attachFiles(const QVariant &urls, const QString &origin)
@@ -1117,7 +1234,7 @@ void ChatController::amendUserMessage(int row, const QString &text)
 
 void ChatController::forkConversation(int row)
 {
-    if (m_client) {
+    if (m_client || m_exaSearch) {
         retireClient();
     }
     resetStreamBuffer();
@@ -1169,7 +1286,7 @@ void ChatController::readAloud(int row)
 
 void ChatController::resolveToolApproval(int row, const QString &decision)
 {
-    if (!m_pendingToolApproval.active || row < 0 || row >= m_messages.messages().size()) {
+    if (!m_pendingToolApproval.active || m_pendingToolApproval.approvalId.isEmpty() || row < 0 || row >= m_messages.messages().size()) {
         return;
     }
     ChatMessage message = m_messages.messages().at(row);
@@ -1179,6 +1296,9 @@ void ChatController::resolveToolApproval(int row, const QString &decision)
 
     const QString normalized = decision.trimmed().toLower();
     const bool denied = normalized == QStringLiteral("no");
+    const bool browser = message.approval.value("type") == "open_web_page";
+    if (!denied && normalized != "yes" && !(browser && normalized == "always"))
+        return;
     QJsonObject approval = message.approval;
     approval[QStringLiteral("status")] = denied ? QStringLiteral("denied") : QStringLiteral("approved");
     approval[QStringLiteral("decision")] = normalized;
@@ -1193,20 +1313,16 @@ void ChatController::resolveToolApproval(int row, const QString &decision)
         persistCurrentConversation();
     }
 
-    QJsonObject output;
-    if (denied) {
-        output = QJsonObject{
-            {QStringLiteral("success"), false},
-            {QStringLiteral("error"), QStringLiteral("User denied Web Browser access to this URL")},
-        };
-    } else {
-        ToolExecutor executor(m_settings, m_currentConversationId);
-        output = executor.execute(pending.call.name, pending.call.arguments);
-    }
-
     ToolBatch batch = pending.batch;
-    batch.completedOutputs.append(protocolAdapter(batch.provider).serializeToolOutput(pending.call.id, output));
-    processToolBatch(std::move(batch));
+    if (denied) {
+        const QJsonObject output{{"success", false}, {"error", browser
+            ? QStringLiteral("User denied Web Browser access to this URL")
+            : QStringLiteral("User denied the tool call.")}};
+        batch.completedOutputs.append(protocolAdapter(batch.provider).serializeToolOutput(pending.call.id, output));
+    } else {
+        batch.remainingCalls.prepend(pending.call);
+    }
+    processToolBatch(std::move(batch), !denied);
 }
 
 void ChatController::ensureCurrentConversationId()
@@ -1230,7 +1346,7 @@ void ChatController::importAttachmentsToWorkspace(const QList<Attachment> &attac
 
 void ChatController::newChat()
 {
-    if (m_client) {
+    if (m_client || m_exaSearch) {
         retireClient();
     }
     resetStreamBuffer();
@@ -1242,6 +1358,7 @@ void ChatController::newChat()
     m_currentConversationId.clear();
     m_conversationBaseEffort.clear();
     m_conversationWebBrowserAlwaysApproved = false;
+    setAnthropicSafeguards(m_settings && m_settings->defaultAnthropicSafeguards());
     m_conversationSystemPrompt.clear();
     m_messages.clear();
     m_pendingAttachments.clear();
@@ -1252,10 +1369,9 @@ void ChatController::loadConversation(const QString &id)
 {
     for (const Conversation &conversation : m_conversations) {
         if (conversation.id == id) {
-            if (m_client) {
+            if (m_client || m_exaSearch)
                 retireClient();
-                setBusy(false);
-            }
+            setBusy(false);
             resetStreamBuffer();
             m_pendingToolApproval = {};
             m_queuedUserPrompts.clear();
@@ -1263,6 +1379,8 @@ void ChatController::loadConversation(const QString &id)
             emit queuedPromptsChanged();
             m_currentConversationId = conversation.id;
             m_conversationWebBrowserAlwaysApproved = conversation.webBrowserAlwaysApproved;
+            m_anthropicSafeguards = conversation.anthropicSafeguards.value_or(m_settings && m_settings->defaultAnthropicSafeguards());
+            emit anthropicSafeguardsChanged();
             m_conversationSystemPrompt = conversation.systemPrompt;
             m_selectedModel = conversation.model;
             m_selectedProviderCategory = conversation.providerCategory;
@@ -1430,7 +1548,7 @@ void ChatController::clearToast()
 
 void ChatController::loadDemoConversation()
 {
-    if (m_client) {
+    if (m_client || m_exaSearch) {
         retireClient();
     }
     resetStreamBuffer();
@@ -1442,6 +1560,7 @@ void ChatController::loadDemoConversation()
     m_currentConversationId.clear();
     m_conversationBaseEffort.clear();
     m_conversationWebBrowserAlwaysApproved = false;
+    setAnthropicSafeguards(m_settings && m_settings->defaultAnthropicSafeguards());
     m_conversationSystemPrompt.clear();
 
     ChatMessage user;
@@ -1499,6 +1618,7 @@ void ChatController::persistCurrentConversation()
     conversation.baseEffort = m_conversationBaseEffort;
     conversation.reasoningMode = m_selectedReasoningMode;
     conversation.webBrowserAlwaysApproved = m_conversationWebBrowserAlwaysApproved;
+    conversation.anthropicSafeguards = m_anthropicSafeguards;
     conversation.systemPrompt = m_conversationSystemPrompt;
     conversation.createdAt = QDateTime::currentDateTimeUtc();
     conversation.updatedAt = QDateTime::currentDateTimeUtc();
@@ -1525,6 +1645,8 @@ QString ChatController::apiKeyForModel(const ModelInfo &model) const
     if (model.provider == ApiProvider::NvidiaChat) {
         return m_settings->nvidiaKey();
     }
+    if (model.provider == ApiProvider::AnthropicMessages)
+        return m_settings->anthropicKey();
     return m_settings->openAIKey();
 }
 

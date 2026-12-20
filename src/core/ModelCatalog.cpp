@@ -37,6 +37,21 @@ QList<ModelInfo> ModelCatalog::models()
     };
 }
 
+ModelInfo ModelCatalog::anthropicModel(const QString &id, const QJsonObject &metadata)
+{
+    ModelInfo model;
+    model.provider = ApiProvider::AnthropicMessages;
+    model.providerLabel = providerName(model.provider);
+    model.apiModel = model.displayName = id.trimmed();
+    model.menuTitle = metadata.value("display_name").toString().trimmed();
+    if (model.menuTitle.isEmpty())
+        model.menuTitle = model.apiModel;
+    model.capabilities = metadata.value("capabilities").toObject();
+    model.supportsImages = model.capabilities.value("image_input").toObject().value("supported").toBool(true);
+    model.supportsFiles = model.capabilities.value("pdf_input").toObject().value("supported").toBool(true);
+    return model;
+}
+
 ModelInfo ModelCatalog::modelForDisplayName(const QString &displayName)
 {
     for (const auto &model : models()) {
@@ -50,6 +65,8 @@ ModelInfo ModelCatalog::modelForDisplayName(const QString &displayName)
 ModelInfo ModelCatalog::modelForProviderAndDisplayName(const QString &provider, const QString &displayName,
                                                         const QString &providerCategory)
 {
+    if (provider.compare("Anthropic", Qt::CaseInsensitive) == 0)
+        return anthropicModel(displayName);
     for (const auto &model : models()) {
         if (model.providerLabel.compare(provider, Qt::CaseInsensitive) == 0
             && model.displayName.compare(displayName, Qt::CaseInsensitive) == 0
@@ -85,12 +102,19 @@ ModelInfo ModelCatalog::modelForApiName(const QString &apiName)
     return custom;
 }
 
+QString ModelCatalog::providerDisplayName(const QString &provider)
+{
+    // Saved conversations and protocol selection use the stable provider ID.
+    return provider == "Anthropic" ? QStringLiteral("Claude Platform") : provider;
+}
+
 QVariantList ModelCatalog::providerOptions()
 {
     QVariantList result;
-    for (const QString &provider : {QStringLiteral("OpenAI"), QStringLiteral("OpenRouter"), QStringLiteral("NVIDIA")}) {
+    for (const QString &provider : {QStringLiteral("OpenAI"), QStringLiteral("OpenRouter"), QStringLiteral("NVIDIA"), QStringLiteral("Anthropic")}) {
         QVariantMap row;
         row["name"] = provider;
+        row["displayName"] = providerDisplayName(provider);
         result.append(row);
     }
     return result;
@@ -162,8 +186,23 @@ QVariantList ModelCatalog::effortOptions()
     return {"Instant", "Medium", "High", "Extra High"};
 }
 
+static const QList<QPair<QString, QString>> anthropicEfforts{
+    {"Low", "low"}, {"Medium", "medium"}, {"High", "high"}, {"Extra High", "xhigh"}, {"Max", "max"}
+};
+
 QVariantList ModelCatalog::effortOptionsForModel(const ModelInfo &model)
 {
+    if (model.provider == ApiProvider::AnthropicMessages) {
+        QVariantList levels{"Default"};
+        const auto effort = model.capabilities.value("effort").toObject();
+        if (effort.value("supported").toBool()) {
+            for (const auto &[label, key] : anthropicEfforts) {
+                if (effort.value(key).toObject().value("supported").toBool())
+                    levels.append(label);
+            }
+        }
+        return levels;
+    }
     const QString apiModel = model.apiModel.trimmed().toLower();
 
     if (model.provider == ApiProvider::OpenAIResponses) {
@@ -214,6 +253,8 @@ QString ModelCatalog::providerName(ApiProvider provider)
         return "OpenAI";
     case ApiProvider::OpenRouterChat:
         return "OpenRouter";
+    case ApiProvider::AnthropicMessages:
+        return "Anthropic";
     case ApiProvider::NvidiaChat:
         return "NVIDIA";
     }
@@ -276,6 +317,13 @@ QString ModelCatalog::openRouterReasoningEffort(const QString &effort)
 
 QString ModelCatalog::reasoningEffort(const ModelInfo &model, const QString &effort)
 {
+    if (model.provider == ApiProvider::AnthropicMessages) {
+        for (const auto &[label, key] : anthropicEfforts) {
+            if (effort == label && effortOptionsForModel(model).contains(label))
+                return key;
+        }
+        return {};
+    }
     const QString apiModel = model.apiModel.trimmed().toLower();
     const QString normalized = effort.trimmed().toLower();
 

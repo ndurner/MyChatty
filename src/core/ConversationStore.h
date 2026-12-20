@@ -4,6 +4,7 @@
 
 #include <QObject>
 #include <QVariantList>
+#include <optional>
 
 namespace MyChatty {
 
@@ -17,6 +18,7 @@ struct Conversation {
     QString baseEffort;
     QString reasoningMode = QStringLiteral("Standard");
     bool webBrowserAlwaysApproved = false;
+    std::optional<bool> anthropicSafeguards;
     QString systemPrompt;
     QDateTime createdAt;
     QDateTime updatedAt;

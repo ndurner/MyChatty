@@ -6,7 +6,22 @@ Popup {
     property var store
     property var controller
     property string page: "settings"
+    property bool savingModels: false
     signal importRequested()
+
+    Connections {
+        target: root.store
+        function onDiscoveryFinished(success) {
+            if (root.savingModels) {
+                root.savingModels = false
+                if (success)
+                    root.close()
+                else
+                    settingsList.contentY = Math.max(0, anthropicCard.y - 42)
+            }
+        }
+    }
+    onClosed: savingModels = false
 
     modal: true
     dim: true
@@ -73,14 +88,19 @@ Popup {
                 Button {
                     width: 96
                     height: 56
-                    text: "Save"
+                    text: store.discovering ? "Loading…" : "Save"
                     font.pixelSize: 20
-                    enabled: true
+                    enabled: !store.discovering
                     onClicked: {
-                        store.save()
-                        if (page === "personalization")
+                        if (page === "personalization") {
+                            store.save()
                             page = "settings"
-                        else
+                            return
+                        }
+                        const needsModels = store.anthropicKey.trim().length > 0 && !store.anthropicModelCount
+                        root.savingModels = needsModels
+                        store.save(true)
+                        if (!needsModels)
                             root.close()
                     }
                     contentItem: Text {
@@ -98,6 +118,7 @@ Popup {
             }
 
             Flickable {
+                id: settingsList
                 visible: page === "settings"
                 width: parent.width
                 height: parent.height - 80
@@ -108,6 +129,7 @@ Popup {
                 Column {
                     id: settingsContent
                     width: parent.width
+                    enabled: !root.savingModels
                     spacing: 24
 
                     Text {
@@ -149,6 +171,77 @@ Popup {
                                 label: "Exa API Key"
                                 value: store.exaKey
                                 onEdited: value => store.exaKey = value
+                            }
+                        }
+                    }
+                    Text {
+                        text: "Claude Platform"
+                        color: "#969696"
+                        font.pixelSize: 21
+                        font.weight: Font.Bold
+                        leftPadding: 18
+                    }
+                    Rectangle {
+                        id: anthropicCard
+                        width: parent.width
+                        height: anthropicSettings.implicitHeight + 36
+                        color: "#ffffff"
+                        radius: 26
+                        Column {
+                            id: anthropicSettings
+                            x: 18
+                            y: 18
+                            width: parent.width - 36
+                            spacing: 12
+                            LabeledSecretField {
+                                width: parent.width
+                                label: "Base URL"
+                                secret: false
+                                placeholder: "https://aws-external-anthropic.eu-central-1.api.aws/v1"
+                                value: store.anthropicBaseUrl
+                                onEdited: value => store.anthropicBaseUrl = value
+                            }
+                            LabeledSecretField {
+                                width: parent.width
+                                label: "API key"
+                                value: store.anthropicKey
+                                onEdited: value => store.anthropicKey = value
+                            }
+                            ComboBox {
+                                width: parent.width
+                                model: ["API key (x-api-key)", "Bearer token (Authorization)"]
+                                currentIndex: store.anthropicBearer ? 1 : 0
+                                onActivated: index => store.anthropicBearer = index === 1
+                            }
+                            LabeledSecretField {
+                                width: parent.width
+                                label: store.anthropicWorkspaceRequired ? "Workspace ID" : "Workspace ID (optional)"
+                                secret: false
+                                placeholder: store.anthropicWorkspaceRequired ? "From AWS Console → Workspaces" : "If required by your provider"
+                                value: store.anthropicWorkspaceId
+                                onEdited: value => store.anthropicWorkspaceId = value
+                            }
+                            Row {
+                                width: parent.width
+                                spacing: 8
+                                Text {
+                                    width: parent.width - (refreshModels.visible ? refreshModels.width + 8 : 0)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    wrapMode: Text.Wrap
+                                    textFormat: Text.PlainText
+                                    color: store.discoveryStatus && !store.discovering ? "#ae362c" : "#666666"
+                                    text: store.discoveryStatus || (store.anthropicModelCount
+                                          ? store.anthropicModelCount + (store.anthropicModelCount === 1 ? " model available" : " models available")
+                                          : "Save to load models from this endpoint.")
+                                }
+                                Button {
+                                    id: refreshModels
+                                    visible: store.anthropicModelCount > 0
+                                    enabled: !store.discovering
+                                    flat: true
+                                    text: "Refresh"
+                                    onClicked: store.discoverAnthropicModels()
+                                }
                             }
                         }
                     }

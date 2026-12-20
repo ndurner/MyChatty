@@ -48,6 +48,7 @@ ApplicationWindow {
             font.pixelSize: chatController.selectorLabel.length > 18 ? 18 : 22
             onClicked: selector.open()
             contentItem: Text {
+                textFormat: Text.PlainText
                 text: parent.text
                 color: "#111111"
                 font: parent.font

@@ -164,6 +164,10 @@ std::unique_ptr<ApiClient> ChatCompletionsProtocolAdapter::createClient(QNetwork
 
 const ProviderProfile &providerProfile(ApiProvider provider)
 {
+    static const AnthropicMessagesProtocolAdapter messages;
+    static const ProviderProfile anthropic{
+        ApiProvider::AnthropicMessages, QStringLiteral("https://api.anthropic.com/v1/messages"), &messages
+    };
     static const OpenAIResponsesProtocolAdapter responses;
     static const ChatCompletionsProtocolAdapter chatCompletions;
     static const ProviderProfile openAI{
@@ -186,6 +190,8 @@ const ProviderProfile &providerProfile(ApiProvider provider)
     };
 
     switch (provider) {
+    case ApiProvider::AnthropicMessages:
+        return anthropic;
     case ApiProvider::OpenRouterChat:
         return openRouter;
     case ApiProvider::NvidiaChat:

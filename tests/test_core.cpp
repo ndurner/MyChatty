@@ -1,4 +1,6 @@
+#include "AnthropicAPI.h"
 #include "ApiClient.h"
+#include <QNetworkReply>
 #include "ApiProtocolAdapter.h"
 #include "ChatSerializer.h"
 #include "ChatController.h"
@@ -14,11 +16,62 @@
 #include <QDir>
 #include <QFile>
 #include <QSignalSpy>
+#include <QSettings>
+#include <QScopeGuard>
+#include <QUuid>
 #include <QStandardPaths>
 #include <QTest>
 #include <QTemporaryFile>
 
 using namespace MyChatty;
+
+// Feed the real clients fragmented replies without opening a socket.
+class FixtureReply final : public QNetworkReply {
+public:
+    FixtureReply(const QNetworkRequest &request, const QByteArray &body, QObject *parent)
+        : QNetworkReply(parent)
+    {
+        setRequest(request);
+        setUrl(request.url());
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+        setRawHeader("Mcp-Session-Id", "abc");
+        open(QIODevice::ReadOnly | QIODevice::Unbuffered);
+        QTimer::singleShot(0, this, [this, body] {
+            for (int i = 0; i < body.size(); i += 17) {
+                buffer.append(body.mid(i, 17));
+                emit readyRead();
+            }
+            setFinished(true);
+            emit finished();
+        });
+    }
+
+    void abort() override { close(); }
+    qint64 bytesAvailable() const override { return buffer.size() + QNetworkReply::bytesAvailable(); }
+
+private:
+    qint64 readData(char *data, qint64 maxSize) override
+    {
+        const auto size = qMin<qint64>(maxSize, buffer.size());
+        memcpy(data, buffer.constData(), size);
+        buffer.remove(0, size);
+        return size;
+    }
+    QByteArray buffer;
+};
+
+class FixtureNetwork : public QNetworkAccessManager {
+public:
+    QList<QByteArray> replies;
+    QList<QNetworkRequest> requests;
+    QList<QJsonObject> payloads;
+    QNetworkReply *createRequest(Operation, const QNetworkRequest &request, QIODevice *body) override
+    {
+        requests.append(request);
+        payloads.append(body ? QJsonDocument::fromJson(body->readAll()).object() : QJsonObject{});
+        return new FixtureReply(request, replies.isEmpty() ? QByteArray() : replies.takeFirst(), this);
+    }
+};
 
 class ApiClientProbe : public ApiClient {
 public:
@@ -137,6 +190,19 @@ public:
         controller.m_pendingTextDelta += text;
     }
 
+    static FixtureNetwork *useFixtureNetwork(ChatController &controller)
+    {
+        auto network = std::make_unique<FixtureNetwork>();
+        auto *ptr = network.get();
+        controller.m_network = std::move(network);
+        return ptr;
+    }
+
+    static void setTurn(ChatController &controller, const ChatRequest &request)
+    {
+        controller.m_turnRequest = request;
+    }
+
     static void useProbeClient(ChatController &controller)
     {
         // Keeps queue-drain tests offline: no request ever reaches a vendor API.
@@ -173,6 +239,444 @@ private slots:
         // Abort handling persists the repaired transcript; keep test runs from
         // touching the real application data directory.
         QStandardPaths::setTestModeEnabled(true);
+    }
+
+    void anthropicSettingsDiscoveryOnSave()
+    {
+        const auto previousName = QCoreApplication::applicationName();
+        QCoreApplication::setApplicationName("MyChattySettingsTest-" + QUuid::createUuid().toString(QUuid::Id128));
+        const auto restore = qScopeGuard([&] {
+            QSettings().clear();
+            QCoreApplication::setApplicationName(previousName);
+        });
+        class Store : public SettingsStore {
+        public:
+            int requests = 0;
+            QByteArray response = R"({"data":[{"id":"test-model"}]})";
+            QNetworkAccessManager *createDiscoveryNetwork() override
+            {
+                ++requests;
+                auto *network = new FixtureNetwork;
+                network->setParent(this);
+                network->replies = {response};
+                return network;
+            }
+        } store;
+        QCOMPARE(store.anthropicBaseUrl(), "https://aws-external-anthropic.eu-central-1.api.aws/v1");
+        QVERIFY(store.anthropicBearer());
+        QVERIFY(store.anthropicWorkspaceRequired());
+        store.save(true);
+        QCOMPARE(store.requests, 0);
+        store.setAnthropicKey("dummy");
+        store.save(true);
+        QVERIFY(store.discoveryStatus().contains("workspace ID"));
+        QCOMPARE(store.requests, 0);
+        store.setAnthropicWorkspaceId("wrkspc_test");
+        QCOMPARE(store.requests, 0);
+        store.save(true);
+        QTRY_VERIFY(!store.discovering());
+        QCOMPARE(store.requests, 1);
+        store.reload();
+        QCOMPARE(store.anthropicModelCount(), 1);
+        store.save(true);
+        QCOMPARE(store.requests, 1);
+
+        store.response = R"({"data":[]})";
+        store.discoverAnthropicModels();
+        QTRY_VERIFY(!store.discovering());
+        QCOMPARE(store.anthropicModelCount(), 1);
+        QVERIFY(!store.discoveryStatus().isEmpty());
+        store.setAnthropicBaseUrl("https://custom.invalid/v1");
+        store.setAnthropicBearer(false);
+        store.save(true);
+        QTRY_VERIFY(!store.discovering());
+        QCOMPARE(store.anthropicModelCount(), 0);
+        QVERIFY(!store.discoveryStatus().isEmpty());
+        store.response = R"({"data":[{"id":"replacement"}]})";
+        store.save(true);
+        QTRY_VERIFY(!store.discovering());
+        store.reload();
+        QCOMPARE(store.anthropicBaseUrl(), "https://custom.invalid/v1");
+        QVERIFY(!store.anthropicWorkspaceRequired());
+        QVERIFY(!store.anthropicBearer());
+        QCOMPARE(store.anthropicModelCount(), 1);
+        QCOMPARE(store.requests, 4);
+        store.setAnthropicBaseUrl("https://api.anthropic.com/v1");
+        store.save();
+        store.reload();
+        QCOMPARE(store.anthropicBaseUrl(), "https://api.anthropic.com/v1");
+        QVERIFY(!store.anthropicBearer());
+        QCOMPARE(store.requests, 4);
+    }
+
+    void toolReviewIsPerConversation()
+    {
+        ChatController controller(nullptr);
+        QVERIFY(!controller.anthropicSafeguards());
+        Conversation reviewed, ordinary;
+        reviewed.id = "reviewed";
+        reviewed.anthropicSafeguards = true;
+        ordinary.id = "ordinary";
+        ordinary.anthropicSafeguards = false;
+        ChatControllerTestAccess::setConversations(controller, {reviewed, ordinary});
+        controller.loadConversation(reviewed.id);
+        QVERIFY(controller.anthropicSafeguards());
+        controller.loadConversation(ordinary.id);
+        QVERIFY(!controller.anthropicSafeguards());
+        controller.setAnthropicSafeguards(true);
+        QVERIFY(controller.anthropicSafeguards());
+        controller.newChat();
+        QVERIFY(!controller.anthropicSafeguards());
+    }
+
+    void claudePlatformDisplayName()
+    {
+        ChatController controller(nullptr);
+        const auto providers = controller.providerOptions();
+        bool found = false;
+        for (const auto &option : providers) {
+            const auto row = option.toMap();
+            const auto id = row.value("name").toString();
+            if (id == "Anthropic") {
+                found = true;
+                QCOMPARE(row.value("displayName").toString(), "Claude Platform");
+            } else {
+                QCOMPARE(row.value("displayName").toString(), id);
+            }
+        }
+        QVERIFY(found);
+        controller.setSelectedProvider("Anthropic");
+        QCOMPARE(controller.selectorLabel(), "Claude Platform");
+
+        Conversation saved;
+        saved.id = "saved";
+        saved.provider = "Anthropic";
+        saved.model = "gateway-model";
+        ChatControllerTestAccess::setConversations(controller, {saved});
+        controller.loadConversation(saved.id);
+        QCOMPARE(controller.selectedProvider(), "Anthropic");
+        QCOMPARE(controller.selectedProviderDisplayName(), "Claude Platform");
+        QCOMPARE(controller.selectorLabel(), "gateway-model");
+    }
+
+    void anthropicDiscoveryAndEffortMatrix()
+    {
+        class Store : public SettingsStore {
+        public:
+            QNetworkAccessManager *createDiscoveryNetwork() override
+            {
+                auto *network = new FixtureNetwork;
+                network->setParent(this);
+                network->replies = {
+                    R"({"data":[{"id":"first","display_name":"One","capabilities":{"effort":{"supported":true,"low":{"supported":true},"high":{"supported":true},"max":{"supported":false}},"image_input":{"supported":false}}}],"last_id":"first","has_more":true})",
+                    R"({"data":[{"id":"second"},{"id":"first"}],"has_more":false})"
+                };
+                connect(network, &QNetworkAccessManager::finished, this, [this](QNetworkReply *reply) {
+                    urls.append(reply->url());
+                    workspaces.append(reply->request().rawHeader("anthropic-workspace-id"));
+                });
+                return network;
+            }
+            QList<QUrl> urls;
+            QList<QByteArray> workspaces;
+        } store;
+        store.setAnthropicBaseUrl("https://example.invalid/custom/v1/");
+        store.setAnthropicKey("dummy");
+        store.setAnthropicWorkspaceId("  wrkspc_test  ");
+        ChatController controller(&store);
+        controller.setSelectedProvider("Anthropic");
+        QVERIFY(controller.selectedModel().isEmpty());
+        store.discoverAnthropicModels();
+        QTRY_VERIFY(!store.discovering());
+        QCOMPARE(store.urls.size(), 2);
+        QCOMPARE(store.workspaces, QList<QByteArray>({"wrkspc_test", "wrkspc_test"}));
+        QCOMPARE(store.urls.back().toString(), "https://example.invalid/custom/v1/models?after_id=first");
+        QCOMPARE(controller.modelOptions().size(), 2);
+        QCOMPARE(controller.selectedModel(), "first");
+        QCOMPARE(controller.selectedMenuTitle(), "One");
+        QCOMPARE(controller.effortOptions(), QVariantList({"Default", "Low", "High"}));
+        QVERIFY(!controller.modelOptions().first().toMap().value("supportsImages").toBool());
+        controller.selectModel("second");
+        QCOMPARE(controller.effortOptions(), QVariantList({"Default"}));
+        store.setAnthropicWorkspaceId("wrkspc_other");
+        QVERIFY(controller.modelOptions().isEmpty());
+        store.discoverAnthropicModels();
+        QTRY_VERIFY(!store.discovering());
+        QCOMPARE(store.workspaces.last(), "wrkspc_other");
+        QCOMPARE(controller.modelOptions().size(), 2);
+        store.setAnthropicBaseUrl("https://other.invalid");
+        QVERIFY(store.anthropicWorkspaceId().isEmpty());
+        QVERIFY(controller.modelOptions().isEmpty());
+        QVERIFY(controller.selectedModel().isEmpty());
+
+        ChatRequest request;
+        const QJsonObject supported{{"supported", true}};
+        const QMap<QString, QString> levels{{"Low","low"}, {"Medium","medium"}, {"High","high"},
+                                           {"Extra High","xhigh"}, {"Max","max"}};
+        for (const QString &available : QStringList{"", "low", "medium", "high", "xhigh", "max"}) {
+            QJsonObject effort{{"supported", !available.isEmpty()}};
+            if (!available.isEmpty())
+                effort[available] = supported;
+            request.model = ModelCatalog::anthropicModel("custom",
+                {{"capabilities", QJsonObject{{"effort", effort}}}});
+            const auto options = ModelCatalog::effortOptionsForModel(request.model);
+            for (const auto &label : QStringList{"Default","Low","Medium","High","Extra High","Max"}) {
+                request.effort = label;
+                const auto payload = protocolAdapter(request.model.provider).buildPayload(request);
+                const bool enabled = !available.isEmpty() && levels.value(label) == available;
+                QCOMPARE(options.contains(label), enabled || label == "Default");
+                QCOMPARE(payload.contains("output_config"), enabled);
+                if (enabled)
+                    QCOMPARE(payload.value("output_config").toObject().value("effort").toString(), available);
+            }
+        }
+    }
+
+    void anthropicPayloadAndContinuation()
+    {
+        ChatRequest req;
+        req.model = ModelCatalog::anthropicModel("custom");
+        req.apiKey = "vendor-secret";
+        req.exaApiKey = "search-secret";
+        req.customInstructions = "Be concise";
+        req.enableWebBrowser = req.enablePageScreenshots = req.enableJavaScriptUse = true;
+        req.enableWebSearch = req.useExaSearch = true;
+        const auto &adapter = protocolAdapter(req.model.provider);
+        auto http = AnthropicAPI::networkRequest(req);
+        QCOMPARE(http.url().toString(), "https://api.anthropic.com/v1/messages");
+        QCOMPARE(http.rawHeader("x-api-key"), "vendor-secret");
+        QVERIFY(!http.hasRawHeader("Authorization"));
+        QVERIFY(!http.hasRawHeader("anthropic-beta"));
+        QVERIFY(!http.hasRawHeader("anthropic-workspace-id"));
+        req.anthropicWorkspaceId = "bad\r\nX-Unwanted: value";
+        QVERIFY(!AnthropicAPI::networkRequest(req).url().isValid());
+        req.anthropicWorkspaceId = "wrkspc_example";
+        QCOMPARE(AnthropicAPI::networkRequest(req).rawHeader("anthropic-workspace-id"), "wrkspc_example");
+        QVERIFY(!QJsonDocument(adapter.buildPayload(req)).toJson().contains("wrkspc_example"));
+        QVERIFY(!adapter.buildPayload(req).contains("safeguards"));
+        req.anthropicBaseUrl = "http://insecure.example";
+        QVERIFY(!AnthropicAPI::networkRequest(req).url().isValid());
+        req.anthropicBaseUrl = "https://example.invalid/api";
+        req.anthropicBearer = req.anthropicSafeguards = true;
+        http = AnthropicAPI::networkRequest(req);
+        QCOMPARE(http.url().path(), "/api/v1/messages");
+        QCOMPARE(http.rawHeader("Authorization"), "Bearer vendor-secret");
+        QVERIFY(!http.hasRawHeader("x-api-key"));
+        QCOMPARE(http.rawHeader("anthropic-beta"), "dangerous-tool-use-2026-09-03");
+        QVERIFY(!AnthropicAPI::networkRequest(req, true).hasRawHeader("anthropic-beta"));
+
+        ChatMessage user, assistant, approval, a, b;
+        user.role = "user";
+        user.text = "Hi";
+        assistant.role = approval.role = a.role = b.role = "assistant";
+        assistant.rawResponse = {{"type","message"}};
+        assistant.rawOutputItems = QJsonDocument::fromJson(R"([
+            {"type":"thinking","thinking":"think","signature":"abc"},
+            {"type":"tool_use","id":"a","name":"eval_javascript","input":{}},
+            {"type":"tool_use","id":"b","name":"get_next_web_page_screenshot","input":{}}
+        ])").array();
+        approval.approval = {{"type","tool_review"}};
+        a.rawOutputItems = {adapter.serializeToolOutput("a", {{"success",false},{"error","denied"}})};
+        QTemporaryFile image;
+        QVERIFY(image.open());
+        image.write("png");
+        image.flush();
+        b.rawOutputItems = {adapter.serializeToolOutput("b", {{"image_path",image.fileName()}})};
+        req.history = {user,assistant,approval,a,b};
+        const auto payload = adapter.buildPayload(req);
+        QCOMPARE(payload.value("model").toString(), "custom");
+        QCOMPARE(payload.value("system").toString(), "Be concise");
+        QVERIFY(!QJsonDocument(payload).toJson().contains("secret"));
+        QVERIFY(!QJsonDocument(payload).toJson().contains(image.fileName().toUtf8()));
+        QCOMPARE(payload.value("safeguards").toArray().first().toObject().value("type").toString(), "dangerous_tool_use");
+        const auto tools = payload.value("tools").toArray();
+        QCOMPARE(tools.size(), 5);
+        for (auto tool : tools)
+            QVERIFY(tool.toObject().value("input_schema").isObject());
+        QCOMPARE(tools.last().toObject().value("name").toString(), "web_search_exa");
+        const auto messages = payload.value("messages").toArray();
+        QCOMPARE(messages.size(), 3);
+        QCOMPARE(messages.at(1).toObject().value("content").toArray(), assistant.rawOutputItems);
+        QCOMPARE(messages.last().toObject().value("role").toString(), "user");
+        const auto results = messages.last().toObject().value("content").toArray();
+        QCOMPARE(results.size(), 2);
+        QVERIFY(results.first().toObject().value("is_error").toBool());
+        QCOMPARE(results.last().toObject().value("tool_use_id").toString(), "b");
+        QCOMPARE(results.last().toObject().value("content").toArray().last().toObject()
+                 .value("source").toObject().value("data").toString(), "cG5n");
+        req.useExaSearch = false;
+        QCOMPARE(adapter.buildPayload(req).value("tools").toArray().size(), 4);
+        req.model.capabilities = QJsonDocument::fromJson(R"({"server_tools":{"web_search":{"supported":true}}})").object();
+        QCOMPARE(adapter.buildPayload(req).value("tools").toArray().last().toObject()
+                 .value("type").toString(), "web_search_20250305");
+    }
+
+    void anthropicStreamingAndSafeguards()
+    {
+        FixtureNetwork network;
+        AnthropicAPI client(&network);
+        ChatRequest request;
+        request.model = ModelCatalog::anthropicModel("fixture");
+        request.anthropicSafeguards = true;
+        request.enableJavaScriptUse = true;
+        const QByteArray start = "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\",\"usage\":{\"input_tokens\":3}}}\n\n"
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"eval_javascript\",\"input\":{}}}\n\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"javascript_source_code\\\":\\\"pri\"}}\n\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"nt(12)\\\"}\"}}\n\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n";
+        const QByteArray end = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"safeguard_results\":[{\"type\":\"dangerous_tool_use\",\"status\":{\"type\":\"available\",\"tool_uses\":{\"one\":{\"type\":\"evaluated\",\"outcome\":\"not_flagged\"}}}}]},\"usage\":{\"output_tokens\":5}}\n\n"
+            "data: {\"type\":\"message_stop\"}\n\n";
+        network.replies = {start+end, start, start+QByteArray("data: {\"type\":\"error\",\"error\":{\"message\":\"no\"}}\n\n"),
+            R"({"type":"message","stop_reason":"tool_use","content":[{"type":"tool_use","id":"one","name":"eval_javascript","input":{}}]})"};
+        QSignalSpy completed(&client, &ApiClient::completed);
+        QSignalSpy failed(&client, &ApiClient::failed);
+        QSignalSpy text(&client, &ApiClient::textDelta);
+        client.send(request);
+        QTRY_COMPARE(completed.count(), 1);
+        QCOMPARE(text.first().first().toString(), "Hello");
+        auto result = completed.takeFirst().first().value<ChatResult>();
+        QCOMPARE(result.text, "Hello");
+        QCOMPARE(result.usage.value("input_tokens").toInt(), 3);
+        QCOMPARE(result.usage.value("output_tokens").toInt(), 5);
+        const auto &adapter = protocolAdapter(request.model.provider);
+        auto calls = adapter.extractToolCalls(result);
+        QCOMPARE(calls.size(), 1);
+        QCOMPARE(calls.first().arguments.value("javascript_source_code").toString(), "print(12)");
+        QVERIFY(calls.first().reviewReason.isEmpty());
+        auto reviews = result.rawResponse.value("safeguard_results").toArray();
+        reviews.append(reviews.first());
+        result.rawResponse["safeguard_results"] = reviews;
+        QVERIFY(!adapter.extractToolCalls(result).first().reviewReason.isEmpty());
+        client.send(request);
+        QTRY_COMPARE(failed.count(), 1);
+        client.send(request);
+        QTRY_COMPARE(failed.count(), 2);
+        QCOMPARE(failed.last().first().toString(), "no");
+        QVERIFY(completed.isEmpty());
+        request.stream = false;
+        client.send(request);
+        QTRY_COMPARE(completed.count(), 1);
+        result = completed.first().first().value<ChatResult>();
+        QVERIFY(!adapter.extractToolCalls(result).first().reviewReason.isEmpty());
+    }
+
+    void anthropicToolBatchRequiresExplicitReview()
+    {
+        ChatController controller(nullptr);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.model = ModelCatalog::anthropicModel("fixture");
+        request.enableJavaScriptUse = request.anthropicSafeguards = true;
+        ChatControllerTestAccess::setTurn(controller, request);
+        ChatResult result;
+        result.rawOutputItems = QJsonDocument::fromJson(R"calls([
+          {"type":"tool_use","id":"a","name":"open_web_page","input":{}},
+          {"type":"tool_use","id":"b","name":"eval_javascript","input":{"javascript_source_code":"print(12)"}},
+          {"type":"tool_use","id":"c","name":"eval_javascript","input":{}},
+          {"type":"tool_use","id":"d","name":"eval_javascript","input":{}}
+        ])calls").array();
+        result.rawResponse = QJsonDocument::fromJson(R"({"stop_reason":"tool_use","safeguard_results":[
+          {"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{
+          "a":{"type":"evaluated","outcome":"not_flagged"},"b":{"type":"evaluated","outcome":"not_flagged"},
+          "c":{"type":"evaluated","outcome":"flagged","explanation":"Check this"},"d":{"type":"unavailable"}}}}]})").object();
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller,result,request.model.provider));
+        QCOMPARE(ChatControllerTestAccess::pendingCallId(controller), "c");
+        const auto outputs = ChatControllerTestAccess::pendingCompletedOutputs(controller);
+        QCOMPARE(outputs.size(), 2);
+        QVERIFY(outputs.first().toObject().value("is_error").toBool());
+        QVERIFY(outputs.last().toObject().value("content").toString().contains("12"));
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        QVERIFY(messages.last().approval.value("reason").toString().contains("Check this"));
+        controller.resolveToolApproval(0,"always");
+        QCOMPARE(ChatControllerTestAccess::pendingCallId(controller), "c");
+        controller.resolveToolApproval(0,"no");
+        QCOMPARE(ChatControllerTestAccess::pendingCallId(controller), "d");
+        QCOMPARE(ChatControllerTestAccess::pendingCompletedOutputs(controller).size(), 3);
+        controller.resolveToolApproval(1,"yes");
+        QVERIFY(ChatControllerTestAccess::pendingCallId(controller).isEmpty());
+    }
+
+    void anthropicExaApprovalAndContinuation()
+    {
+        SettingsStore store;
+        store.setAnthropicBaseUrl("https://gateway.invalid/v1");
+        store.setAnthropicBearer(true);
+        store.setAnthropicKey("model-key");
+        store.setAnthropicWorkspaceId("wrkspc_initial");
+        store.setWebSearchEnabled(true);
+        store.setExaSearchEnabled(true);
+        store.setExaKey("search-key");
+        ChatController controller(&store);
+        controller.setSelectedProvider("Anthropic");
+        controller.setSelectedModel("fixture");
+        controller.setAnthropicSafeguards(true);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        network->replies = {
+            "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\"}}\n\n"
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"s1\",\"name\":\"web_search_exa\",\"input\":{\"query\":\"Qt\"}}}\n\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"safeguard_results\":["
+            "{\"type\":\"dangerous_tool_use\",\"status\":{\"type\":\"available\",\"tool_uses\":{}}}]}}\n\n"
+            "data: {\"type\":\"message_stop\"}\n\n",
+            R"({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}})", {},
+            R"({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Search result"}]}})",
+            "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\"}}\n\n"
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Answer\"}}\n\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+            "data: {\"type\":\"message_stop\"}\n\n"
+        };
+        QSignalSpy approval(&controller, &ChatController::toolApprovalRequested);
+        controller.sendMessage("Search for Qt");
+        QTRY_COMPARE(approval.count(), 1);
+        QCOMPARE(network->requests.size(), 1);
+        QCOMPARE(network->requests.first().rawHeader("anthropic-workspace-id"), "wrkspc_initial");
+        store.setAnthropicWorkspaceId("wrkspc_new");
+        controller.setAnthropicSafeguards(false);
+        controller.resolveToolApproval(approval.first().first().toInt(), "yes");
+        QTRY_VERIFY(!controller.busy());
+        QCOMPARE(network->requests.size(), 5);
+        QCOMPARE(network->requests.at(3).rawHeader("x-api-key"), "search-key");
+        for (int i = 1; i <= 3; ++i)
+            QVERIFY(!network->requests.at(i).hasRawHeader("anthropic-workspace-id"));
+        QCOMPARE(network->requests.last().rawHeader("anthropic-workspace-id"), "wrkspc_initial");
+        QCOMPARE(network->requests.last().rawHeader("Authorization"), "Bearer model-key");
+        const auto followUp = network->payloads.last();
+        QVERIFY(followUp.contains("safeguards"));
+        QVERIFY(!QJsonDocument(followUp).toJson().contains("search-key"));
+        const auto history = followUp.value("messages").toArray();
+        QCOMPARE(history.size(), 3);
+        const auto result = history.last().toObject().value("content").toArray().first().toObject();
+        QCOMPARE(result.value("tool_use_id").toString(), "s1");
+        QVERIFY(result.value("content").toString().contains("Search result"));
+        const auto &messages = ChatControllerTestAccess::messages(controller);
+        QCOMPARE(messages.messages().last().text, "Answer");
+        const auto calls = messages.data(messages.index(1), ChatMessageModel::ToolCallsRole).toList();
+        QCOMPARE(calls.size(), 1);
+        QVERIFY(calls.first().toMap().value("hasOutput").toBool());
+    }
+
+    void exaMcpSessionUsesSeparateCredentials()
+    {
+        FixtureNetwork network;
+        network.replies = {R"({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}})", {},
+                           "data: {\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Result\"}]}}\r\n\r\n"};
+        ExaSearch search(&network);
+        QSignalSpy done(&search, &ExaSearch::finished);
+        search.start("Qt", "exa-key");
+        QTRY_COMPARE(done.count(), 1);
+        QCOMPARE(network.requests.size(), 3);
+        const auto last = network.requests.last();
+        QCOMPARE(last.url().toString(), "https://mcp.exa.ai/mcp");
+        QCOMPARE(last.rawHeader("x-api-key"), "exa-key");
+        QCOMPARE(last.rawHeader("Mcp-Session-Id"), "abc");
+        QVERIFY(!last.hasRawHeader("Authorization"));
+        QCOMPARE(network.payloads.last().value("params").toObject().value("name").toString(), "web_search_exa");
+        QCOMPARE(done.first().first().toJsonObject().value("text").toString(), "Result");
     }
 
     void providerProfilesShareProtocolsWithoutSharingVendorConfiguration()

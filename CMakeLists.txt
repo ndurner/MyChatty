@@ -34,6 +34,11 @@ add_library(mychatty_core STATIC
     src/core/MarkdownRenderer.h
     src/core/ModelCatalog.cpp
     src/core/ModelCatalog.h
+    src/core/AnthropicAPI.cpp
+    src/core/AnthropicAPI.h
+    src/core/AnthropicProtocol.cpp
+    src/core/ExaSearch.cpp
+    src/core/ExaSearch.h
     src/core/OpenaiChatAPI.cpp
     src/core/OpenaiChatAPI.h
     src/core/OpenaiResponsesAPI.cpp

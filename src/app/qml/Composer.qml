@@ -66,6 +66,7 @@ Item {
                     onClicked: root.modelClicked()
                     contentItem: Text {
                         id: editModelLabel
+                        textFormat: Text.PlainText
                         text: controller.selectorLabel
                         color: "#26313f"
                         font.pixelSize: 13

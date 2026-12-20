@@ -10,7 +10,8 @@ namespace MyChatty {
 enum class ApiProvider {
     OpenAIResponses,
     OpenRouterChat,
-    NvidiaChat
+    NvidiaChat,
+    AnthropicMessages
 };
 
 struct ModelInfo {
@@ -25,11 +26,13 @@ struct ModelInfo {
     QJsonObject chatParameters;
     QString countryFlag;
     QString providerCategory;
+    QJsonObject capabilities;
 };
 
 class ModelCatalog {
 public:
     static QList<ModelInfo> models();
+    static ModelInfo anthropicModel(const QString &id, const QJsonObject &metadata = {});
     static ModelInfo modelForDisplayName(const QString &displayName);
     static ModelInfo modelForProviderAndDisplayName(const QString &provider, const QString &displayName,
                                                     const QString &providerCategory = {});
@@ -40,6 +43,7 @@ public:
     static QVariantList effortOptions();
     static QVariantList effortOptionsForModel(const ModelInfo &model);
     static QString providerName(ApiProvider provider);
+    static QString providerDisplayName(const QString &provider);
     static bool supportsProReasoning(const ModelInfo &model);
     static bool supportsMidTurnSteering(const ModelInfo &model);
     static QString reasoningEffort(const ModelInfo &model, const QString &effort);

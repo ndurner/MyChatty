@@ -30,6 +30,8 @@ QString compactJson(const QJsonValue &value)
 
 QString toolLabel(const QString &name)
 {
+    if (name == "web_search_exa")
+        return QStringLiteral("Exa Search");
     if (name == QStringLiteral("eval_javascript")) {
         return QStringLiteral("Code Interpreter");
     }
@@ -50,7 +52,8 @@ QString toolLabel(const QString &name)
 
 bool isToolOutputItem(const QJsonObject &item)
 {
-    return item.value("type").toString() == QStringLiteral("function_call_output")
+    return item.value("type") == "tool_result" || item.value("type") == "web_search_tool_result"
+        || item.value("type").toString() == QStringLiteral("function_call_output")
         || item.value("role").toString() == QStringLiteral("tool");
 }
 
@@ -79,7 +82,11 @@ QVariantList toolCallsForMessage(const QList<ChatMessage> &messages, int row)
     for (const QJsonValue &item : messages.at(row).rawOutputItems) {
         displayItems.append(item);
     }
-    for (int i = row + 1; i < messages.size() && isToolOnlyMessage(messages.at(i)); ++i) {
+    for (int i = row + 1; i < messages.size() && messages.at(row).approval.isEmpty(); ++i) {
+        if (!messages.at(i).approval.isEmpty())
+            continue;
+        if (!isToolOnlyMessage(messages.at(i)))
+            break;
         for (const QJsonValue &item : messages.at(i).rawOutputItems) {
             displayItems.append(item);
         }
@@ -93,7 +100,7 @@ QVariantList toolCallsForMessage(const QList<ChatMessage> &messages, int row)
             QVariantMap row;
             row["name"] = name;
             row["label"] = toolLabel(name);
-            row["arguments"] = compactJson(item.value("arguments"));
+            row["arguments"] = compactJson(item.contains("input") ? item.value("input") : item.value("arguments"));
             row["output"] = compactJson(item.value("output"));
             row["isOutput"] = false;
             row["hasOutput"] = !row.value("output").toString().isEmpty();
@@ -101,13 +108,14 @@ QVariantList toolCallsForMessage(const QList<ChatMessage> &messages, int row)
             rows.append(row);
             continue;
         }
-        if (item.value("type").toString() == QStringLiteral("function_call")) {
+        if (item.value("type") == "function_call" || item.value("type") == "tool_use"
+            || item.value("type") == "server_tool_use") {
             const QString name = item.value("name").toString();
-            const QString callId = item.value("call_id").toString();
+            const QString callId = item.value("call_id").toString(item.value("id").toString());
             QVariantMap row;
             row["name"] = name;
             row["label"] = toolLabel(name);
-            row["arguments"] = compactJson(item.value("arguments"));
+            row["arguments"] = compactJson(item.contains("input") ? item.value("input") : item.value("arguments"));
             row["output"] = {};
             row["isOutput"] = false;
             row["hasOutput"] = false;
@@ -139,7 +147,7 @@ QVariantList toolCallsForMessage(const QList<ChatMessage> &messages, int row)
         }
 
         if (isToolOutputItem(item)) {
-            const QString callId = item.value("call_id").toString(item.value("tool_call_id").toString());
+            const QString callId = item.value("call_id").toString(item.value("tool_call_id").toString(item.value("tool_use_id").toString()));
             const QString output = compactJson(item.value("output").isUndefined() ? item.value("content") : item.value("output"));
             if (!callId.isEmpty() && rowForCallId.contains(callId)) {
                 QVariantMap row = rows.at(rowForCallId.value(callId)).toMap();
@@ -264,7 +272,7 @@ void ChatMessageModel::append(const ChatMessage &message)
     endInsertRows();
     if (isToolOnlyMessage(message)) {
         for (int previous = row - 1; previous >= 0; --previous) {
-            if (!isToolOnlyMessage(m_messages.at(previous))) {
+            if (m_messages.at(previous).approval.isEmpty() && !isToolOnlyMessage(m_messages.at(previous))) {
                 const QModelIndex idx = index(previous);
                 emit dataChanged(idx, idx, {ToolCallsRole});
                 break;

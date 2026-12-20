@@ -25,6 +25,8 @@ static QJsonObject conversationToJson(const Conversation &conversation)
         {"baseEffort", conversation.baseEffort},
         {"reasoningMode", conversation.reasoningMode},
         {"webBrowserAlwaysApproved", conversation.webBrowserAlwaysApproved},
+        {"anthropicSafeguards", conversation.anthropicSafeguards
+             ? QJsonValue(*conversation.anthropicSafeguards) : QJsonValue(QJsonValue::Undefined)},
         {"systemPrompt", conversation.systemPrompt},
         {"createdAt", conversation.createdAt.toUTC().toString(Qt::ISODateWithMs)},
         {"updatedAt", conversation.updatedAt.toUTC().toString(Qt::ISODateWithMs)},
@@ -47,6 +49,8 @@ static Conversation conversationFromJson(const QJsonObject &object)
     conversation.baseEffort = object.value("baseEffort").toString();
     conversation.reasoningMode = object.value("reasoningMode").toString("Standard");
     conversation.webBrowserAlwaysApproved = object.value("webBrowserAlwaysApproved").toBool(false);
+    if (object.value("anthropicSafeguards").isBool())
+        conversation.anthropicSafeguards = object.value("anthropicSafeguards").toBool();
     conversation.systemPrompt = object.value("systemPrompt").toString();
     if (!object.contains("reasoningMode")
         && conversation.effort.compare(QStringLiteral("Pro"), Qt::CaseInsensitive) == 0) {

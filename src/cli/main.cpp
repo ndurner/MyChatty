@@ -108,7 +108,11 @@ int main(int argc, char *argv[])
     parser.setApplicationDescription("Run MyChatty provider calls through the shared app code.");
     parser.addHelpOption();
     parser.addOptions({
-        {{"p", "provider"}, "Provider: openai, openrouter, or nvidia.", "provider", "openai"},
+        {{"p", "provider"}, "Provider: openai, openrouter, nvidia, or anthropic.", "provider", "openai"},
+        {"base-url", "Claude Platform base URL (optionally ending in /v1).", "url"},
+        {"workspace-id", "Workspace ID for Claude Platform on AWS.", "id"},
+        {"bearer", "Send the Claude Platform key as an Authorization bearer token."},
+        {"safeguards", "Request server-side review for Claude Platform."},
         {{"m", "model"}, "API model name or display name.", "model"},
         {{"e", "effort"}, "Effort: Instant, Medium, High, or Extra High.", "effort", "Medium"},
         {"reasoning-mode", "GPT-5.6 reasoning mode: Standard or Pro.", "mode", "Standard"},
@@ -120,7 +124,7 @@ int main(int argc, char *argv[])
         {"exa-search", "Use Exa for web search instead of provider-native search."},
         {"json", "Print result JSON instead of streaming plain text."},
         {"dry-run", "Print the JSON request payload and exit."},
-        {"no-stream", "Disable streaming for chat-completions providers."},
+        {"no-stream", "Disable streaming for chat completions and Messages."},
         {"no-cache", "Bypass and overwrite the CLI response cache."},
         {"code-interpreter", "Advertise the local eval_javascript Code Interpreter tool."},
         {"settings-keys", "Read missing provider API keys from the MyChatty app QSettings domain."},
@@ -146,7 +150,13 @@ int main(int argc, char *argv[])
                    ? ModelCatalog::modelForProviderAndDisplayName("NVIDIA", "MiniMax M3")
                    : ModelCatalog::modelForApiName("gpt-5.4-mini"))
         : ModelCatalog::modelForApiName(modelArg);
-    if (provider == "openrouter" && model.provider != ApiProvider::OpenRouterChat) {
+    if (provider == "anthropic") {
+        if (modelArg.trimmed().isEmpty()) {
+            QTextStream(stderr) << "Claude Platform requires an explicit --model ID.\n";
+            return 2;
+        }
+        model = ModelCatalog::anthropicModel(modelArg);
+    } else if (provider == "openrouter" && model.provider != ApiProvider::OpenRouterChat) {
         model.provider = ApiProvider::OpenRouterChat;
         model.providerLabel = "OpenRouter";
     } else if (provider == "nvidia" && model.provider != ApiProvider::NvidiaChat) {
@@ -184,11 +194,38 @@ int main(int argc, char *argv[])
     request.useExaSearch = parser.isSet("exa-search");
     request.enableJavaScriptUse = parser.isSet("code-interpreter");
     request.stream = !parser.isSet("no-stream");
-    request.apiKey = model.provider == ApiProvider::OpenRouterChat
-        ? openRouterKey(parser.isSet("settings-keys"))
-        : model.provider == ApiProvider::NvidiaChat
-            ? nvidiaKey(parser.isSet("settings-keys"))
-            : openAIKey(parser.isSet("settings-keys"));
+    if (model.provider == ApiProvider::AnthropicMessages) {
+        QSettings settings("NilsDurner", "MyChatty");
+        const bool saved = parser.isSet("settings-keys");
+        const auto savedUrl = settings.value("anthropicBaseUrl", request.anthropicBaseUrl).toString();
+        request.anthropicBaseUrl = optionValue(parser, "base-url",
+            saved ? savedUrl : request.anthropicBaseUrl);
+        request.apiKey = qEnvironmentVariable("ANTHROPIC_API_KEY").trimmed();
+        request.anthropicWorkspaceId = parser.value("workspace-id").trimmed();
+        if (saved && request.anthropicBaseUrl == savedUrl) {
+            if (request.apiKey.isEmpty())
+                request.apiKey = settings.value("anthropicKey").toString();
+            request.anthropicBearer = settings.value("anthropicBearer").toBool();
+            const auto savedWorkspace = settings.value("anthropicWorkspaceId").toString();
+            if (!parser.isSet("workspace-id"))
+                request.anthropicWorkspaceId = savedWorkspace;
+            const auto models = QJsonDocument::fromJson(settings.value("anthropicModels").toByteArray()).array();
+            for (const auto &row : models) {
+                if (request.anthropicWorkspaceId == savedWorkspace && row.toObject().value("id") == model.apiModel)
+                    request.model = ModelCatalog::anthropicModel(model.apiModel, row.toObject());
+            }
+        }
+        request.anthropicBearer |= parser.isSet("bearer");
+        request.anthropicSafeguards = parser.isSet("safeguards");
+        if (!parser.isSet("effort"))
+            request.effort = "Default";
+    } else {
+        request.apiKey = model.provider == ApiProvider::OpenRouterChat
+            ? openRouterKey(parser.isSet("settings-keys"))
+            : model.provider == ApiProvider::NvidiaChat
+                ? nvidiaKey(parser.isSet("settings-keys"))
+                : openAIKey(parser.isSet("settings-keys"));
+    }
 
     const ApiProtocolAdapter &adapter = protocolAdapter(model.provider);
     const QJsonObject payload = adapter.buildPayload(request);
@@ -198,11 +235,17 @@ int main(int argc, char *argv[])
     }
 
     if (request.apiKey.trimmed().isEmpty()) {
-        QTextStream(stderr) << "Missing API key for " << ModelCatalog::providerName(model.provider) << ".\n";
+        QTextStream(stderr) << "Missing API key for " << ModelCatalog::providerDisplayName(model.providerLabel) << ".\n";
         return 3;
     }
 
-    const QString cacheKey = QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    QString scope;
+    if (model.provider == ApiProvider::AnthropicMessages) {
+        scope = request.anthropicBaseUrl + "\n";
+        if (!request.anthropicWorkspaceId.isEmpty())
+            scope += request.anthropicWorkspaceId + "\n";
+    }
+    const QString cacheKey = scope + QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
     const QString path = cachePath(cacheKey);
     if (!parser.isSet("no-cache")) {
         QFile cached(path);

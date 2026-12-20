@@ -5,6 +5,8 @@ Item {
     id: fieldRoot
     property string label
     property string value: ""
+    property bool secret: true
+    property string placeholder: "sk-..."
     signal edited(string value)
 
     onValueChanged: {
@@ -27,8 +29,10 @@ Item {
             id: input
             width: parent.width
             height: 52
-            echoMode: TextInput.Password
-            placeholderText: "sk-..."
+            echoMode: fieldRoot.secret ? TextInput.Password : TextInput.Normal
+            wrapMode: fieldRoot.secret ? TextInput.NoWrap : TextInput.WrapAnywhere
+            verticalAlignment: TextInput.AlignVCenter
+            placeholderText: fieldRoot.placeholder
             font.pixelSize: 15
             color: "#111111"
             placeholderTextColor: "#9a9a9a"
