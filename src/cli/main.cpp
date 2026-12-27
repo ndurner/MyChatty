@@ -114,8 +114,8 @@ int main(int argc, char *argv[])
         {"bearer", "Send the Claude Platform key as an Authorization bearer token."},
         {"safeguards", "Request server-side review for Claude Platform."},
         {{"m", "model"}, "API model name or display name.", "model"},
-        {{"e", "effort"}, "Effort: Instant, Medium, High, or Extra High.", "effort", "Medium"},
-        {"reasoning-mode", "GPT-5.6 reasoning mode: Standard or Pro.", "mode", "Standard"},
+        {{"e", "effort"}, "Effort: Instant, Minimal, Low, Medium, High, Extra High, or Max (model dependent).", "effort", "Medium"},
+        {"reasoning-mode", "Reasoning mode: Standard or Pro on supported models.", "mode", "Standard"},
         {{"q", "prompt"}, "Prompt text.", "prompt"},
         {{"f", "file"}, "Read prompt text from a file.", "file"},
         {{"i", "instructions"}, "Custom instructions.", "instructions"},
@@ -157,6 +157,9 @@ int main(int argc, char *argv[])
         }
         model = ModelCatalog::anthropicModel(modelArg);
     } else if (provider == "openrouter" && model.provider != ApiProvider::OpenRouterChat) {
+        const auto routerModel = ModelCatalog::modelForProviderAndDisplayName("OpenRouter", modelArg);
+        if (routerModel.displayName.compare(modelArg, Qt::CaseInsensitive) == 0)
+            model = routerModel;
         model.provider = ApiProvider::OpenRouterChat;
         model.providerLabel = "OpenRouter";
     } else if (provider == "nvidia" && model.provider != ApiProvider::NvidiaChat) {

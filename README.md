@@ -28,7 +28,7 @@ without duplicating request serialization or streaming parsing code.
   tables, links, and bare URLs.
 - Streaming responses
 - Two-level provider/model selector for OpenAI, OpenRouter, NVIDIA, and Claude Platform.
-- Model catalog entries for GPT-6 Astra, GPT-5.6, GPT-5.5, GPT-5.4 mini,
+- Model catalog entries for GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Luna, Gemini 4, Gemini Helium,
   OpenRouter models, and live-tested NVIDIA NIM models.
 - OpenRouter provider pinning for region-specific GLM-5.3, Kimi K3, and
   GLM-5.3 Flash routes.
@@ -135,7 +135,7 @@ The CLI sends requests through the same provider classes as the app.
 ```sh
 ./build/bin/mychatty-cli \
   --provider openai \
-  --model gpt-5.4-mini \
+  --model gpt-6-luna \
   --prompt "Reply with one sentence."
 
 ./build/bin/mychatty-cli \
@@ -162,7 +162,7 @@ Use `--dry-run` to inspect the JSON payload without making a network request:
 Useful options:
 
 - `--effort "Medium"`: selects the reasoning/effort mapping.
-- `--reasoning-mode Pro`: enables GPT-5.6 Pro mode. OpenAI sends
+- `--reasoning-mode Pro`: enables Pro mode on Sol, Terra, and Luna. OpenAI sends
   `reasoning.mode`; OpenRouter selects its corresponding `-pro` model.
 - `--max-tokens 256`: caps output tokens.
 - `--instructions "..."`: adds custom instructions.
@@ -302,23 +302,21 @@ The built-in model catalog currently contains:
 
 | Display name | API model | API provider | Pinned provider |
 | --- | --- | --- | --- |
-| GPT-6 Astra | `gpt-6-astra` | OpenAI Responses (WebSocket) | |
-| GPT-5.6 Sol | `gpt-5.6-sol` | OpenAI Responses (WebSocket) | |
-| GPT-5.6 Terra | `gpt-5.6-terra` | OpenAI Responses (WebSocket) | |
-| GPT-5.6 Luna | `gpt-5.6-luna` | OpenAI Responses (WebSocket) | |
-| GPT-5.5 | `gpt-5.5` | OpenAI Responses (WebSocket) | |
-| GPT-5.4 mini | `gpt-5.4-mini` | OpenAI Responses (WebSocket) | |
-| GPT-5.5 Pro | `gpt-5.5-pro` | OpenAI Responses (WebSocket) | |
-| GPT-5.6 Sol | `openai/gpt-5.6-sol` | OpenRouter | |
-| GPT-5.6 Terra | `openai/gpt-5.6-terra` | OpenRouter | |
-| GPT-5.6 Luna | `openai/gpt-5.6-luna` | OpenRouter | |
+| GPT-6.3 Astra | `gpt-6.3-astra` | OpenAI Responses (WebSocket) | |
+| GPT-6.2 Sol | `gpt-6.2-sol` | OpenAI Responses (WebSocket) | |
+| GPT-6.1 Terra | `gpt-6.1-terra` | OpenAI Responses (WebSocket) | |
+| GPT-6 Luna | `gpt-6-luna` | OpenAI Responses (WebSocket) | |
+| GPT-6.3 Astra | `openai/gpt-6.3-astra` | OpenRouter | |
+| GPT-6.2 Sol | `openai/gpt-6.2-sol` | OpenRouter | |
+| GPT-6.1 Terra | `openai/gpt-6.1-terra` | OpenRouter | |
+| GPT-6 Luna | `openai/gpt-6-luna` | OpenRouter | |
 | GLM-5.3 (PRC) | `z-ai/glm-5.3` | OpenRouter | Z.ai |
 | GLM-5.3 (US) | `z-ai/glm-5.3` | OpenRouter | DeepInfra |
 | Kimi K3 (PRC) | `moonshotai/kimi-k3` | OpenRouter | Moonshot AI |
 | Kimi K3 (US) | `moonshotai/kimi-k3` | OpenRouter | Together |
-| Gemini 3.5 Flash | `google/gemini-3.5-flash` | OpenRouter | |
-| Gemini Flash Lite | `google/gemini-3.1-flash-lite` | OpenRouter | |
-| Gemini Pro Latest | `~google/gemini-pro-latest` | OpenRouter | |
+| Gemini 4 Neon | `google/gemini-4-neon` | OpenRouter | |
+| Gemini 4 Carbon | `google/gemini-4-carbon` | OpenRouter | |
+| Gemini Helium | `google/gemini-helium` | OpenRouter | |
 | GPT OSS 20B | `openai/gpt-oss-20b` | OpenRouter | |
 | Gemma 4 Free | `google/gemma-4-26b-a4b-it:free` | OpenRouter | |
 | GLM-5.3 Flash (PRC) | `z-ai/glm-5.3-flash` | OpenRouter | Z.ai |

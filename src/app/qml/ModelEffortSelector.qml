@@ -12,7 +12,7 @@ Popup {
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     width: Math.min(300, parent ? parent.width - 72 : 300)
-    height: (page === "models" || page === "subcategories" || controller.effortOptions.length > 5) ? 548 : 512
+    height: (page === "models" || page === "subcategories" || controller.effortOptions.length > 5 || controller.supportsProReasoning) ? 548 : 512
     x: parent ? (parent.width - width) / 2 : 80
     y: 78
 
@@ -40,7 +40,7 @@ Popup {
                     anchors.right: chevronWrap.left
                     anchors.verticalCenter: parent.verticalCenter
                     textFormat: Text.PlainText
-                    readonly property bool stacked: controller.selectedProvider === "Anthropic" && controller.selectedMenuTitle.length > 0
+                    readonly property bool stacked: controller.selectedMenuTitle.length > 0
                     text: controller.selectedProviderDisplayName + (controller.selectedMenuTitle
                           ? (stacked ? "\n" : " / ") + controller.selectedMenuTitle : "")
                     maximumLineCount: stacked ? 2 : 1
@@ -125,7 +125,7 @@ Popup {
                 model: controller.effortOptions
                 delegate: Button {
                     width: parent.width
-                    height: 56
+                    height: controller.supportsProReasoning && controller.effortOptions.length > 5 ? 41 : 50
                     padding: 0
                     onClicked: {
                         controller.selectedEffort = modelData

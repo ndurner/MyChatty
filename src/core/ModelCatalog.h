@@ -41,12 +41,12 @@ public:
     static QVariantList modelOptions();
     static QVariantList modelOptionsForProvider(const QString &provider);
     static QVariantList effortOptions();
-    static QVariantList effortOptionsForModel(const ModelInfo &model);
+    static QVariantList effortOptionsForModel(const ModelInfo &model, bool pro = false);
     static QString providerName(ApiProvider provider);
     static QString providerDisplayName(const QString &provider);
     static bool supportsProReasoning(const ModelInfo &model);
     static bool supportsMidTurnSteering(const ModelInfo &model);
-    static QString reasoningEffort(const ModelInfo &model, const QString &effort);
+    static QString reasoningEffort(const ModelInfo &model, const QString &effort, bool pro = false);
     static QString openAIReasoningEffort(const QString &effort);
     static QString openRouterReasoningEffort(const QString &effort);
     static QString textVerbosity(const QString &effort);

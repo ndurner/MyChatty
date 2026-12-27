@@ -575,10 +575,10 @@ QJsonObject ChatCompletionsProtocolAdapter::buildPayload(const ChatRequest &requ
     }
 
     QString apiModel = request.model.apiModel;
-    if (openRouter
+    const bool pro = openRouter
         && request.reasoningMode.compare(QStringLiteral("Pro"), Qt::CaseInsensitive) == 0
-        && ModelCatalog::supportsProReasoning(request.model)
-        && !apiModel.endsWith(QStringLiteral("-pro"), Qt::CaseInsensitive)) {
+        && ModelCatalog::supportsProReasoning(request.model);
+    if (pro && !apiModel.endsWith(QStringLiteral("-pro"), Qt::CaseInsensitive)) {
         apiModel += QStringLiteral("-pro");
     }
 
@@ -587,7 +587,7 @@ QJsonObject ChatCompletionsProtocolAdapter::buildPayload(const ChatRequest &requ
         {"messages", messages},
         {"stream", request.stream},
     };
-    const QString reasoningEffort = ModelCatalog::reasoningEffort(request.model, request.effort);
+    const QString reasoningEffort = ModelCatalog::reasoningEffort(request.model, request.effort, pro);
     if (openRouter && !reasoningEffort.isEmpty()) {
         body["reasoning"] = QJsonObject{
             {"effort", reasoningEffort},
