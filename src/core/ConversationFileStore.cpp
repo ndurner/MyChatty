@@ -1,9 +1,11 @@
 #include "ConversationFileStore.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QStandardPaths>
 
 #include <utility>
@@ -11,19 +13,18 @@
 namespace MyChatty {
 namespace {
 
-static constexpr qint64 MaxTextBytes = 2 * 1024 * 1024;
-
-bool isInsideRoot(const QString &path, const QString &root)
+bool saveBytes(const QString &path, const QByteArray &bytes)
 {
-    return path == root || path.startsWith(root + QDir::separator());
+    if (path.isEmpty())
+        return false;
+    QSaveFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
 }
 
 QString filesRoot()
 {
-    const QString root = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
-                             .filePath(QStringLiteral("conversation-files"));
-    QDir().mkpath(root);
-    return root;
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+        .filePath(QStringLiteral("conversation-files"));
 }
 
 } // namespace
@@ -32,59 +33,62 @@ ConversationFileStore::ConversationFileStore(QString conversationId, QObject *pa
     : QObject(parent)
     , m_conversationId(std::move(conversationId))
 {
-    QDir().mkpath(QDir(rootPath()).filePath(QStringLiteral("uploads")));
-    QDir().mkpath(QDir(rootPath()).filePath(QStringLiteral("tmp")));
-    QDir().mkpath(QDir(rootPath()).filePath(QStringLiteral("repos")));
 }
 
 QString ConversationFileStore::rootPath() const
 {
+    static const QRegularExpression safeId(QStringLiteral("^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$"));
     QString id = m_conversationId;
-    id.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]")), QStringLiteral("_"));
-    if (id.isEmpty()) {
-        id = QStringLiteral("unsaved");
-    }
+    if (!safeId.match(id).hasMatch())
+        id = "." + QString::fromLatin1(QCryptographicHash::hash(id.toUtf8(), QCryptographicHash::Sha256).toHex());
     return QDir(filesRoot()).filePath(id);
+}
+
+QString ConversationFileStore::homePath() const
+{
+    return QDir(rootPath()).filePath(QStringLiteral("home"));
 }
 
 QString ConversationFileStore::safeFileName(const QString &fileName) const
 {
     QString name = QFileInfo(fileName).fileName();
     name.replace(QRegularExpression(QStringLiteral("[/\\\\:]")), QStringLiteral("_"));
-    return name.isEmpty() ? QStringLiteral("attachment") : name;
+    return name.isEmpty() || name == "." || name == ".." ? QStringLiteral("attachment") : name;
 }
 
-QString ConversationFileStore::resolvePath(const QString &path, bool allowCreate) const
+QString ConversationFileStore::resolvePath(const QString &path, Access access, bool createParents) const
 {
-    QString normalized = QDir::cleanPath(path.trimmed());
-    if (normalized.isEmpty() || normalized == QStringLiteral(".")) {
-        normalized = QStringLiteral("/");
-    }
-    while (normalized.startsWith('/')) {
-        normalized.remove(0, 1);
-    }
-    if (normalized.startsWith(QStringLiteral("../")) || normalized == QStringLiteral("..")) {
+    // Resolve only virtual POSIX paths. Never give a host path to the script.
+    if (path.isEmpty() || path.contains(QChar::Null) || path.contains('\\') || path.contains(':'))
         return {};
-    }
-
-    const QDir root(rootPath());
-    const QString absoluteRoot = QFileInfo(rootPath()).canonicalFilePath();
-    const QString candidate = root.filePath(normalized);
-    if (allowCreate) {
-        QDir().mkpath(QFileInfo(candidate).absolutePath());
-        const QString parent = QFileInfo(candidate).absoluteDir().canonicalPath();
-        if (absoluteRoot.isEmpty() || parent.isEmpty() || !isInsideRoot(parent, absoluteRoot)) {
-            return {};
+    QStringList parts;
+    for (const auto &part : path.split('/', Qt::SkipEmptyParts)) {
+        if (part == ".")
+            continue;
+        if (part == "..") {
+            if (parts.isEmpty())
+                return {};
+            parts.removeLast();
+        } else {
+            parts.append(part);
         }
-        return candidate;
     }
-
-    const QFileInfo info(candidate);
-    const QString canonical = info.exists() ? info.canonicalFilePath() : QFileInfo(info.absolutePath()).canonicalFilePath();
-    if (absoluteRoot.isEmpty() || canonical.isEmpty() || !isInsideRoot(canonical, absoluteRoot)) {
+    if (access != Access::Read && parts.isEmpty())
         return {};
+    if (access == Access::Write && parts.first().compare("uploads", Qt::CaseInsensitive) == 0)
+        return {};
+
+    QString current = homePath();
+    if (QFileInfo(filesRoot()).isSymLink() || QFileInfo(rootPath()).isSymLink() || QFileInfo(current).isSymLink())
+        return {};
+    for (const auto &part : std::as_const(parts)) {
+        current = QDir(current).filePath(part);
+        if (QFileInfo(current).isSymLink())
+            return {};
     }
-    return candidate;
+    if (createParents && !QDir().mkpath(QFileInfo(current).absolutePath()))
+        return {};
+    return current;
 }
 
 QString ConversationFileStore::importAttachment(const Attachment &attachment) const
@@ -98,96 +102,91 @@ QString ConversationFileStore::importAttachment(const Attachment &attachment) co
     }
 
     const QString relative = QStringLiteral("/uploads/%1").arg(safeFileName(attachment.fileName));
-    const QString targetPath = resolvePath(relative, true);
-    if (targetPath.isEmpty()) {
-        return {};
-    }
-    QFile target(targetPath);
-    if (!target.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return {};
-    }
-    target.write(source.readAll());
-    return relative;
+    const QString targetPath = resolvePath(relative, Access::Import, true);
+    return saveBytes(targetPath, source.readAll()) ? relative : QString();
 }
 
 QString ConversationFileStore::importDataAttachment(const QString &fileName, const QByteArray &bytes) const
 {
     QString name = safeFileName(fileName);
     QString relative = QStringLiteral("/uploads/%1").arg(name);
-    QString targetPath = resolvePath(relative, true);
+    QString targetPath = resolvePath(relative, Access::Import, true);
     for (int suffix = 2; QFileInfo::exists(targetPath); ++suffix) {
         const QFileInfo info(name);
         name = QStringLiteral("%1-%2%3").arg(info.completeBaseName(), QString::number(suffix),
                                              info.suffix().isEmpty() ? QString() : QStringLiteral(".") + info.suffix());
         relative = QStringLiteral("/uploads/%1").arg(name);
-        targetPath = resolvePath(relative, true);
+        targetPath = resolvePath(relative, Access::Import, true);
     }
-    if (targetPath.isEmpty()) {
-        return {};
-    }
-    QFile target(targetPath);
-    if (!target.open(QIODevice::WriteOnly | QIODevice::Truncate) || target.write(bytes) != bytes.size()) {
-        return {};
-    }
-    return targetPath;
+    return saveBytes(targetPath, bytes) ? targetPath : QString();
+}
+
+bool ConversationFileStore::isDirectory(const QString &path) const
+{
+    const QString absolute = resolvePath(path);
+    return !absolute.isEmpty() && (absolute == homePath() || QFileInfo(absolute).isDir());
+}
+
+bool ConversationFileStore::makeDirectory(const QString &path, bool recursive)
+{
+    const QString absolute = resolvePath(path, Access::Write);
+    if (absolute.isEmpty())
+        return recursive && resolvePath(path) == homePath();
+    if (recursive)
+        return QDir().mkpath(absolute);
+    const QFileInfo target(absolute);
+    if (target.absolutePath() == homePath() && !QDir().mkpath(homePath()))
+        return false;
+    return QDir().mkdir(absolute);
 }
 
 QStringList ConversationFileStore::list(const QString &path) const
 {
     const QString absolute = resolvePath(path);
-    if (absolute.isEmpty()) {
+    if (absolute.isEmpty())
         return {};
-    }
-    QDir dir(absolute);
-    if (!dir.exists()) {
-        return {};
-    }
-    return dir.entryList(QDir::NoDotAndDotDot | QDir::AllEntries, QDir::Name);
+    return QDir(absolute).entryList(QDir::NoDotAndDotDot | QDir::AllEntries | QDir::Hidden | QDir::NoSymLinks, QDir::Name);
 }
 
-QString ConversationFileStore::readText(const QString &path) const
+QVariant ConversationFileStore::readBytes(const QString &path) const
 {
     const QString absolute = resolvePath(path);
-    if (absolute.isEmpty()) {
+    if (absolute.isEmpty() || !QFileInfo(absolute).isFile())
         return {};
-    }
     QFile file(absolute);
-    if (!file.open(QIODevice::ReadOnly)) {
+    if (!file.open(QIODevice::ReadOnly))
         return {};
-    }
-    return QString::fromUtf8(file.read(MaxTextBytes + 1).left(MaxTextBytes));
+    const auto bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError)
+        return {};
+    return bytes.isNull() ? QByteArray("") : bytes;
+}
+
+bool ConversationFileStore::writeBytes(const QString &path, const QByteArray &bytes)
+{
+    return saveBytes(resolvePath(path, Access::Write, true), bytes);
+}
+
+QVariant ConversationFileStore::readText(const QString &path) const
+{
+    const QVariant bytes = readBytes(path);
+    return bytes.isValid() ? QVariant(QString::fromUtf8(bytes.toByteArray())) : QVariant();
 }
 
 bool ConversationFileStore::writeText(const QString &path, const QString &content)
 {
-    const QString normalized = QDir::cleanPath(path).startsWith(QStringLiteral("tmp/")) || QDir::cleanPath(path).startsWith(QStringLiteral("/tmp/"))
-        ? path
-        : QStringLiteral("/tmp/%1").arg(QFileInfo(path).fileName());
-    const QString absolute = resolvePath(normalized, true);
-    if (absolute.isEmpty()) {
-        return false;
-    }
-    QFile file(absolute);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return false;
-    }
-    file.write(content.left(MaxTextBytes).toUtf8());
-    return true;
+    return writeBytes(path, content.toUtf8());
 }
 
 bool ConversationFileStore::exists(const QString &path) const
 {
     const QString absolute = resolvePath(path);
-    return !absolute.isEmpty() && QFileInfo::exists(absolute);
+    return !absolute.isEmpty() && (absolute == homePath() || QFileInfo::exists(absolute));
 }
 
 bool ConversationFileStore::remove(const QString &path)
 {
-    const QString normalized = QDir::cleanPath(path);
-    if (!normalized.startsWith(QStringLiteral("tmp/")) && !normalized.startsWith(QStringLiteral("/tmp/"))) {
-        return false;
-    }
-    const QString absolute = resolvePath(path);
+    const QString absolute = resolvePath(path, Access::Write);
     return !absolute.isEmpty() && QFile::remove(absolute);
 }
 

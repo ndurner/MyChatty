@@ -15,7 +15,6 @@ public:
     QJsonObject execute(const QString &name, const QJsonObject &arguments) const;
 
 private:
-    QJsonObject evalJavaScript(const QJsonObject &arguments) const;
     QJsonObject openPage(const QJsonObject &arguments) const;
     QJsonObject readPageText(const QJsonObject &arguments) const;
     QJsonObject getNextScreenshot(const QJsonObject &arguments) const;

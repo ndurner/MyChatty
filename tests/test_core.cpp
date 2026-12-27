@@ -4,16 +4,18 @@
 #include "ApiProtocolAdapter.h"
 #include "ChatSerializer.h"
 #include "ChatController.h"
+#include "ConversationFileStore.h"
 #include "ChatTypes.h"
 #include "MarkdownRenderer.h"
 #include "ModelCatalog.h"
 #include "OpenaiResponsesAPI.h"
 #include "SseParser.h"
-#include "ToolExecutor.h"
+#include "ScriptSession.h"
 #include "WebPageText.h"
 
 #include <QJsonDocument>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QSignalSpy>
 #include <QSettings>
@@ -28,15 +30,17 @@ using namespace MyChatty;
 // Feed the real clients fragmented replies without opening a socket.
 class FixtureReply final : public QNetworkReply {
 public:
-    FixtureReply(const QNetworkRequest &request, const QByteArray &body, QObject *parent)
+    FixtureReply(const QNetworkRequest &request, const QByteArray &body, QObject *parent, int delay, const QUrl &redirect)
         : QNetworkReply(parent)
     {
         setRequest(request);
         setUrl(request.url());
-        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, redirect.isEmpty() ? 200 : 302);
+        if (!redirect.isEmpty())
+            setAttribute(QNetworkRequest::RedirectionTargetAttribute, redirect);
         setRawHeader("Mcp-Session-Id", "abc");
         open(QIODevice::ReadOnly | QIODevice::Unbuffered);
-        QTimer::singleShot(0, this, [this, body] {
+        QTimer::singleShot(delay, this, [this, body] {
             for (int i = 0; i < body.size(); i += 17) {
                 buffer.append(body.mid(i, 17));
                 emit readyRead();
@@ -63,15 +67,43 @@ private:
 class FixtureNetwork : public QNetworkAccessManager {
 public:
     QList<QByteArray> replies;
+    QList<int> delays;
+    QList<QUrl> redirects;
     QList<QNetworkRequest> requests;
     QList<QJsonObject> payloads;
     QNetworkReply *createRequest(Operation, const QNetworkRequest &request, QIODevice *body) override
     {
         requests.append(request);
         payloads.append(body ? QJsonDocument::fromJson(body->readAll()).object() : QJsonObject{});
-        return new FixtureReply(request, replies.isEmpty() ? QByteArray() : replies.takeFirst(), this);
+        return new FixtureReply(request, replies.isEmpty() ? QByteArray() : replies.takeFirst(), this,
+                                delays.isEmpty() ? 0 : delays.takeFirst(),
+                                redirects.isEmpty() ? QUrl() : redirects.takeFirst());
     }
 };
+
+// Only tests wait for asynchronous JavaScript results. No network is used.
+static QJsonObject runScript(const QString &id, const QString &source, const QVariantMap &response = {})
+{
+    ScriptSession session(id);
+    QSignalSpy completed(&session, &ScriptSession::completed);
+    QObject::connect(&session, &ScriptSession::fetchRequested, &session, [&](const auto &requests) {
+        for (const auto &request : requests)
+            session.resume(request.id, response, response.isEmpty() ? "No fixture" : "");
+    });
+    session.start(source);
+    if (!completed.wait(5000))
+        return {{"error", "Test did not receive a result"}};
+    return completed.first().first().toJsonObject();
+}
+
+static ChatResult scriptCall(const QString &source)
+{
+    ChatResult result;
+    const QJsonObject args{{"javascript_source_code", source}};
+    result.rawOutputItems = {QJsonObject{{"type", "function_call"}, {"call_id", "js"},
+        {"name", "eval_javascript"}, {"arguments", QString::fromUtf8(QJsonDocument(args).toJson())}}};
+    return result;
+}
 
 class ApiClientProbe : public ApiClient {
 public:
@@ -130,6 +162,11 @@ public:
     static bool continueAfterToolCalls(ChatController &controller, const ChatResult &result, ApiProvider provider)
     {
         return controller.continueAfterToolCalls(result, provider, 0);
+    }
+
+    static QString conversationId(const ChatController &controller)
+    {
+        return controller.m_currentConversationId;
     }
 
     static QString pendingCallId(const ChatController &controller)
@@ -583,7 +620,7 @@ private slots:
           "a":{"type":"evaluated","outcome":"not_flagged"},"b":{"type":"evaluated","outcome":"not_flagged"},
           "c":{"type":"evaluated","outcome":"flagged","explanation":"Check this"},"d":{"type":"unavailable"}}}}]})").object();
         QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller,result,request.model.provider));
-        QCOMPARE(ChatControllerTestAccess::pendingCallId(controller), "c");
+        QTRY_COMPARE(ChatControllerTestAccess::pendingCallId(controller), QString("c"));
         const auto outputs = ChatControllerTestAccess::pendingCompletedOutputs(controller);
         QCOMPARE(outputs.size(), 2);
         QVERIFY(outputs.first().toObject().value("is_error").toBool());
@@ -596,7 +633,7 @@ private slots:
         QCOMPARE(ChatControllerTestAccess::pendingCallId(controller), "d");
         QCOMPARE(ChatControllerTestAccess::pendingCompletedOutputs(controller).size(), 3);
         controller.resolveToolApproval(1,"yes");
-        QVERIFY(ChatControllerTestAccess::pendingCallId(controller).isEmpty());
+        QTRY_VERIFY(ChatControllerTestAccess::pendingCallId(controller).isEmpty());
     }
 
     void anthropicExaApprovalAndContinuation()
@@ -1655,28 +1692,426 @@ private slots:
         QCOMPARE(payload.value("reasoning").toObject().value("effort").toString(), QString("medium"));
     }
 
-    void toolExecutorEvaluatesJavaScript()
+    void javaScriptProviderContracts()
     {
-        ToolExecutor executor(nullptr, "test-js");
-        const QJsonObject result = executor.execute("eval_javascript", QJsonObject{
-            {"javascript_source_code", "const x = 2 ** 10; print(x + Math.sqrt(81));"},
+        for (auto provider : {ApiProvider::OpenAIResponses, ApiProvider::OpenRouterChat,
+                              ApiProvider::NvidiaChat, ApiProvider::AnthropicMessages}) {
+            ChatRequest request;
+            request.model.provider = provider;
+            request.model.apiModel = "fixture";
+            const auto &adapter = protocolAdapter(provider);
+            QVERIFY(adapter.buildPayload(request).value("tools").toArray().isEmpty());
+            request.enableJavaScriptUse = true;
+            const auto tools = adapter.buildPayload(request).value("tools").toArray();
+            QCOMPARE(tools.size(), 1);
+            auto tool = tools.first().toObject();
+            const bool anthropic = provider == ApiProvider::AnthropicMessages;
+            const bool chat = provider == ApiProvider::OpenRouterChat || provider == ApiProvider::NvidiaChat;
+            if (!anthropic)
+                QCOMPARE(tool.value("type").toString(), "function");
+            if (chat)
+                tool = tool.value("function").toObject();
+            QCOMPARE(tool.value("name").toString(), "eval_javascript");
+            QVERIFY(tool.value("description").toString().contains("process.env.HOME"));
+            QVERIFY(tool.value("description").toString().contains("node:fs"));
+            const auto schema = tool.value(anthropic ? "input_schema" : "parameters").toObject();
+            QCOMPARE(schema.value("required").toArray(), QJsonArray{"javascript_source_code"});
+            QCOMPARE(schema.value("properties").toObject().size(), 1);
+            QCOMPARE(schema.value("properties").toObject().value("javascript_source_code")
+                         .toObject().value("type").toString(), "string");
+            const auto output = adapter.serializeToolOutput("id", {{"success", true}, {"prints", "ok"}});
+            QCOMPARE(output.value(anthropic ? "tool_use_id" : chat ? "tool_call_id" : "call_id").toString(), "id");
+            QVERIFY(QJsonDocument(output).toJson().contains("ok"));
+        }
+    }
+
+    void disabledJavaScriptIsRejected()
+    {
+        for (auto provider : {ApiProvider::OpenAIResponses, ApiProvider::OpenRouterChat,
+                              ApiProvider::NvidiaChat, ApiProvider::AnthropicMessages}) {
+            ChatController controller(nullptr);
+            ChatControllerTestAccess::useProbeClient(controller);
+            ChatRequest request;
+            request.model.provider = provider;
+            ChatControllerTestAccess::setTurn(controller, request);
+            ChatResult result;
+            const QJsonObject args{{"javascript_source_code", "print('unexpected')"}};
+            const QString encoded = QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
+            if (provider == ApiProvider::AnthropicMessages) {
+                result.rawOutputItems = {QJsonObject{{"type", "tool_use"}, {"id", "js"},
+                                                     {"name", "eval_javascript"}, {"input", args}}};
+                result.rawResponse = {{"stop_reason", "tool_use"}};
+            } else if (provider == ApiProvider::OpenAIResponses) {
+                result.rawOutputItems = {QJsonObject{{"type", "function_call"}, {"call_id", "js"},
+                                                     {"name", "eval_javascript"}, {"arguments", encoded}}};
+            } else {
+                const QJsonObject function{{"name", "eval_javascript"}, {"arguments", encoded}};
+                const QJsonObject call{{"type", "function"}, {"id", "js"}, {"function", function}};
+                result.rawOutputItems = {QJsonObject{{"role", "assistant"}, {"tool_calls", QJsonArray{call}}}};
+            }
+            QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, provider));
+            const auto messages = ChatControllerTestAccess::messages(controller).messages();
+            QVERIFY(!messages.isEmpty());
+            QVERIFY(QJsonDocument(messages.first().rawOutputItems).toJson().contains("Tool was not enabled"));
+        }
+    }
+
+    void javaScriptFetchApproval()
+    {
+        for (const auto &decision : {"yes", "no", "abort"}) {
+            ChatController controller(nullptr);
+            auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+            ChatControllerTestAccess::useProbeClient(controller);
+            ChatControllerTestAccess::alwaysApproveWebBrowser(controller);
+            ChatRequest request;
+            request.enableJavaScriptUse = true;
+            ChatControllerTestAccess::setTurn(controller, request);
+            network->replies.append(R"({"number":42})");
+            const QString url = "https://example.test/items?q=red";
+            auto result = scriptCall("fetch('https://example.test/items?q=red').then(r=>r.json()).then(data=>print(data.number))");
+            QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+            QVERIFY(network->requests.isEmpty());
+            const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+            QTRY_COMPARE(messages.size(), 1);
+            QCOMPARE(messages.first().approval.value("type").toString(), "script_fetch");
+            QCOMPARE(messages.first().approval.value("url").toString(), url);
+            controller.resolveToolApproval(0, "always");
+            QVERIFY(network->requests.isEmpty());
+            const bool abort = QString(decision) == "abort";
+            controller.resolveToolApproval(0, abort ? "yes" : decision);
+            if (QString(decision) == "no") {
+                QVERIFY(network->requests.isEmpty());
+                continue;
+            }
+            QCOMPARE(network->requests.size(), 1);
+            const auto req = network->requests.first();
+            QCOMPARE(req.url().toString(), url);
+            QCOMPARE(req.attribute(QNetworkRequest::RedirectPolicyAttribute).toInt(), int(QNetworkRequest::ManualRedirectPolicy));
+            QCOMPARE(req.attribute(QNetworkRequest::CookieLoadControlAttribute).toInt(), int(QNetworkRequest::Manual));
+            QVERIFY(!req.hasRawHeader("Authorization"));
+            if (abort) {
+                controller.newChat();
+                QCoreApplication::processEvents();
+                QVERIFY(messages.isEmpty());
+                continue;
+            }
+            QTRY_VERIFY(messages.size() >= 2);
+            QVERIFY(QJsonDocument(messages.at(1).rawOutputItems).toJson().contains("42"));
+        }
+    }
+
+    void javaScriptFetchConcurrent()
+    {
+        ChatController controller(nullptr);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        ChatControllerTestAccess::setTurn(controller, request);
+        network->replies = {R"(["slow","fast"])", "first", "second"};
+        network->delays = {0, 100, 0};
+        const auto result = scriptCall(R"JS(
+            const base = 'https://example.test/';
+            fetch(base + "catalog").then(r => r.json()).then(names =>
+                Promise.all(names.map(name => fetch(base + name).then(r => r.text())))
+            ).then(data => print(data.join("-")));
+        )JS");
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        QTRY_COMPARE(messages.size(), 1);
+        QCOMPARE(messages.first().approval.value("url").toString(), "https://example.test/catalog");
+        QVERIFY(network->requests.isEmpty());
+        controller.resolveToolApproval(0, "yes");
+        QTRY_COMPARE(messages.size(), 2);
+        QCOMPARE(messages.at(1).approval.value("url").toString(), "https://example.test/slow");
+        controller.resolveToolApproval(1, "yes");
+        QCOMPARE(messages.size(), 3);
+        QCOMPARE(messages.at(2).approval.value("url").toString(), "https://example.test/fast");
+        controller.resolveToolApproval(2, "yes");
+        // Both requests must be in flight before either reply is delivered.
+        QCOMPARE(network->requests.size(), 3);
+        QCOMPARE(network->requests.at(1).url().path(), "/slow");
+        QCOMPARE(network->requests.at(2).url().path(), "/fast");
+        QTRY_VERIFY(messages.size() >= 4);
+        QVERIFY(QJsonDocument(messages.at(3).rawOutputItems).toJson().contains("first-second"));
+    }
+
+    void javaScriptFetchRedirectAndDenial()
+    {
+        ChatController controller(nullptr);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        ChatControllerTestAccess::setTurn(controller, request);
+        network->replies = {"", "ok"};
+        network->redirects = {QUrl("https://example.test:8443/other")};
+        auto result = scriptCall(R"JS(
+            const base = 'https://example.test/';
+            Promise.all([fetch(base + "redirect").catch(e => e.message),
+                         fetch(base + "same").then(r => r.text())])
+                   .then(values => print(values.join("-")));
+        )JS");
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        QTRY_COMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 1);
+        controller.resolveToolApproval(0, "origin");
+        QCOMPARE(network->requests.size(), 2);
+        QTRY_COMPARE(messages.size(), 2);
+        QVERIFY(messages.at(1).approval.value("redirect").toBool());
+        QCOMPARE(messages.at(1).approval.value("url").toString(), "https://example.test:8443/other");
+        controller.resolveToolApproval(1, "no");
+        QTRY_VERIFY(messages.size() >= 3);
+        QCOMPARE(network->requests.size(), 2);
+        QVERIFY(QJsonDocument(messages.at(2).rawOutputItems).toJson().contains("User denied fetch-ok"));
+        controller.newChat();
+        ChatControllerTestAccess::setTurn(controller, request);
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QTRY_COMPARE(messages.size(), 1);
+        QCOMPARE(network->requests.size(), 2);
+        QCOMPARE(messages.first().approval.value("status").toString(), "pending");
+    }
+
+    void javaScriptFetchCancelsSiblingApproval()
+    {
+        ChatController controller(nullptr);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        ChatControllerTestAccess::setTurn(controller, request);
+        network->replies = {"ok", "invalid JSON"};
+        const auto result = scriptCall(R"JS(
+            const base = 'https://example.test/';
+            fetch(base).then(() => Promise.all([
+                fetch('https://other.test/'),
+                fetch(base + 'data').then(r => r.json())
+            ]));
+        )JS");
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QTRY_COMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 1);
+        controller.resolveToolApproval(0, "origin");
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        QTRY_VERIFY(messages.size() >= 3);
+        QCOMPARE(network->requests.size(), 2);
+        QCOMPARE(network->requests.last().url().path(), "/data");
+        QCOMPARE(messages.at(1).approval.value("status").toString(), "cancelled");
+        QVERIFY(QJsonDocument(messages.at(2).rawOutputItems).toJson().contains("promise rejected"));
+    }
+
+    void javaScriptLongComputationKeepsEventLoopResponsive()
+    {
+        ScriptSession session(newId("long"));
+        QSignalSpy completed(&session, &ScriptSession::completed);
+        bool ticked = false;
+        QTimer::singleShot(0, &session, [&] { ticked = true; });
+        QElapsedTimer elapsed;
+        elapsed.start();
+        session.start("const start = Date.now(); while (Date.now() - start < 2200) {} print('done');");
+        QTRY_VERIFY_WITH_TIMEOUT(ticked, 1000);
+        QVERIFY(elapsed.elapsed() < 1500);
+        QVERIFY(completed.isEmpty());
+        QTRY_COMPARE(completed.size(), 1);
+        QCOMPARE(completed.first().first().toJsonObject().value("prints").toString(), "done\n");
+    }
+
+    void javaScriptInterruptsPromiseCallback()
+    {
+        const auto id = newId("interrupt");
+        ConversationFileStore store(id);
+        const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
+        ScriptSession session(id);
+        QSignalSpy completed(&session, &ScriptSession::completed);
+        connect(&session, &ScriptSession::fetchRequested, &session, [&](const auto &requests) {
+            session.resume(requests.first().id, {{"status", 200}});
         });
+        session.start("fetch('https://example.test/').then(() => { fs.writeText('running','yes'); while (true) {} })");
+        QTRY_VERIFY(store.exists("running"));
+        session.cancel();
+        QTRY_COMPARE_WITH_TIMEOUT(completed.size(), 1, 1500);
+        QCOMPARE(completed.first().first().toJsonObject().value("error").toString(), "JavaScript cancelled");
+    }
+
+    void javaScriptStopDuringExecution()
+    {
+        ChatController controller(nullptr);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        ChatControllerTestAccess::setTurn(controller, request);
+        ChatControllerTestAccess::primeStreamingAbort(controller, -1, {}, ApiProvider::OpenAIResponses);
+        auto result = scriptCall("fs.writeText('running','yes'); while (true) {}");
+        auto next = scriptCall("fs.writeText('unexpected','yes')").rawOutputItems.first().toObject();
+        next["call_id"] = "next";
+        result.rawOutputItems.append(next);
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        ConversationFileStore store(ChatControllerTestAccess::conversationId(controller));
+        const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
+        QTRY_VERIFY(store.exists("running"));
+        QVERIFY(controller.busy());
+        controller.abortActiveRequest();
+        QVERIFY(!controller.busy());
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        QCOMPARE(messages.size(), 2);
+        for (const auto &message : messages)
+            QVERIFY(QJsonDocument(message.rawOutputItems).toJson().contains("Aborted by user"));
+        QTest::qWait(50);
+        QCOMPARE(messages.size(), 2);
+        QVERIFY(!store.exists("unexpected"));
+    }
+
+    void javaScriptStopDuringFetch()
+    {
+        ChatController controller(nullptr);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        ChatControllerTestAccess::setTurn(controller, request);
+        ChatControllerTestAccess::primeStreamingAbort(controller, -1, {}, ApiProvider::OpenAIResponses);
+        const auto result = scriptCall("Promise.all([fetch('https://a.test/'), fetch('https://b.test/')])");
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        QTRY_COMPARE(messages.size(), 1);
+        controller.resolveToolApproval(0, "yes");
+        QCOMPARE(network->requests.size(), 1);
+        QCOMPARE(messages.size(), 2);
+        controller.abortActiveRequest();
+        QVERIFY(!controller.busy());
+        QCOMPARE(messages.at(1).approval.value("status").toString(), "cancelled");
+        QTest::qWait(50);
+        QCOMPARE(messages.size(), 3);
+        QVERIFY(QJsonDocument(messages.last().rawOutputItems).toJson().contains("Aborted by user"));
+    }
+
+    void javaScriptBinaryFiles()
+    {
+        const auto id = newId("binary");
+        ConversationFileStore store(id);
+        const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
+        const QString large(1024 * 1024 + 1, QChar(0xe9));
+        QVERIFY(store.writeText("large", large));
+        QCOMPARE(store.readText("large").toString(), large);
+        const auto result = runScript(id, R"JS(
+            const Buffer = require('node:buffer').Buffer;
+            const data = Buffer.alloc(3 * 1024 * 1024, 17);
+            data[1] = 0;
+            data[data.length - 2] = 255;
+            fs.writeFileSync('bin', data.subarray(1, data.length - 1));
+            const b = fs.readFileSync('bin');
+            print(Buffer.isBuffer(b), b.length, b[0], b[b.length-1]);
+            const raw = Buffer.concat([Buffer.from('00ff','hex'),Buffer.from('é')]);
+            print(raw.toString('hex'), Buffer.from(raw.toString('base64'),'base64').toString('hex'));
+            fs.writeFileSync('raw', new Uint8Array([0,128,255]).buffer);
+            print(fs.readFileSync('raw', 'hex'), fs.readFileSync('large','utf8').length);
+        )JS");
+        QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
+        QCOMPARE(result.value("prints").toString(), "true 3145726 0 255\n00ffc3a9 00ffc3a9\n0080ff 1048577\n");
+    }
+
+    void javaScriptFetchResponse()
+    {
+        QVariantMap response{{"url", "https://example.test/"}, {"status", 200},
+                             {"headers", QVariantMap{{"content-type", "text/plain"}}},
+                             {"body", QByteArray("abc\nDef\nAbc")}};
+        const auto run = [&](const QString &source) {
+            return runScript(newId("fetch"), source, response);
+        };
+        auto result = run(R"JS(
+            fetch('https://example.test/').then(r => {
+                print(r.ok, r.status, r.headers.get('Content-Type'));
+                return r.text();
+            }).then(s => print(s.split(/\r?\n/).filter(line => /abc/i.test(line))));
+        )JS");
+        QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
+        QCOMPARE(result.value("prints").toString(), "true 200 text/plain\n[\"abc\",\"Abc\"]\n");
+        response["body"] = QByteArray::fromHex("000180ff");
+        result = run("fetch('https://example.test/').then(r => r.arrayBuffer()).then(b => print(Buffer.from(b).toString('hex')))");
+        QCOMPARE(result.value("prints").toString(), "000180ff\n");
+        response["status"] = 404;
+        response["body"] = QByteArray("");
+        result = run("fetch('https://example.test/').then(r => { print(r.ok, r.status); return r.arrayBuffer(); }).then(b => print(b.byteLength))");
+        QCOMPARE(result.value("prints").toString(), "false 404\n0\n");
+        QVERIFY(!run("fetch('file:///etc/hosts')").value("success").toBool());
+        QVERIFY(!run("fetch('https://example.test/',{method:'POST'})").value("success").toBool());
+        QVERIFY(!run("fetch('https://example.test/').then(r => r.json())").value("success").toBool());
+    }
+
+    void javaScriptLazyHome()
+    {
+        const QString id = newId("workspace");
+        ConversationFileStore store(id);
+        const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
+        auto result = runScript(id, R"JS(
+            const fs = require('node:fs');
+            print(process.env.HOME, process.cwd(), require('os').homedir(),
+                  fs.existsSync('.'), fs.readdirSync('/'), fs.existsSync('missing'));
+        )JS");
+        QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
+        QCOMPARE(result.value("prints").toString(), "/ / / true [] false\n");
+        QVERIFY(!runScript(id, "fs.readFileSync('missing')").value("success").toBool());
+        QVERIFY(!runScript(id, "require('child_process')").value("success").toBool());
+        QVERIFY(!runScript(id, "fs.writeFileSync('../escape','x')").value("success").toBool());
+        QVERIFY(!runScript(id, "fs.writeFileSync('/../../escape','x')").value("success").toBool());
+        QVERIFY(!QFileInfo::exists(store.rootPath()));
+
+        result = runScript(id, R"JS(
+            const path = require('node:path');
+            fs.writeFileSync(path.join(process.env.HOME, '.note'), 'héllo', 'utf8');
+            fs.mkdirSync('a/b', {recursive:true});
+            fs.writeFileSync('a/b/empty', '');
+        )JS");
+        QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
+        QVERIFY(QFileInfo::exists(store.homePath() + "/.note"));
+        result = runScript(id, R"JS(
+            const f = require('fs');
+            print(f.readFileSync('.note','utf8'), f.readFileSync('/a/b/empty').length === 0,
+                  f.readdirSync('.').includes('.note'));
+            f.unlinkSync('.note');
+        )JS");
+        QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
+        QCOMPARE(result.value("prints").toString(), "héllo true true\n");
+        QVERIFY(!store.exists(".note"));
+        QCOMPARE(runScript(newId("other"), "print(fs.readdirSync('/'))").value("prints").toString(), "[]\n");
+    }
+
+    void javaScriptHomeProtectsAttachmentsAndCache()
+    {
+        ConversationFileStore store(newId("workspace"));
+        const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
+        QVERIFY(QDir().mkpath(store.rootPath() + "/web-pages"));
+        QVERIFY(store.list().isEmpty());
+        QVERIFY(!QFileInfo::exists(store.homePath()));
+        QVERIFY(!store.importDataAttachment("a.txt", "original").isEmpty());
+        QCOMPARE(store.list(), QStringList{"uploads"});
+        QVERIFY(!store.writeText("a/../uploads/a.txt", "overwrite"));
+        QVERIFY(!store.remove("/uploads/a.txt"));
+        QCOMPARE(store.readText("uploads/a.txt").toString(), "original");
+#ifdef Q_OS_UNIX
+        QVERIFY(QFile::link(store.rootPath(), store.homePath() + "/link"));
+        QVERIFY(!store.writeText("link/web-pages/sub/file", "test"));
+        QVERIFY(!QFileInfo::exists(store.rootPath() + "/web-pages/sub"));
+        QVERIFY(!store.exists("link/web-pages"));
+        QVERIFY(QFile::link(store.homePath() + "/uploads/a.txt", store.homePath() + "/alias"));
+        QVERIFY(!store.writeText("alias", "overwrite"));
+        QVERIFY(!store.readText("alias").isValid());
+#endif
+    }
+
+    void scriptSessionEvaluatesJavaScript()
+    {
+        const auto result = runScript("test-js", "const x = 2 ** 10; print(x + Math.sqrt(81));");
         QVERIFY(result.value("success").toBool());
         QCOMPARE(result.value("prints").toString(), QString("1033\n"));
     }
 
-    void toolExecutorProvidesScopedJavaScriptFs()
+    void scriptSessionProvidesScopedJavaScriptFs()
     {
-        ToolExecutor executor(nullptr, "test-js-fs");
-        QJsonObject result = executor.execute("eval_javascript", QJsonObject{
-            {"javascript_source_code", "fs.writeText('/tmp/result.txt', 'hello fs'); print(fs.readText('/tmp/result.txt'));"},
-        });
+        auto result = runScript("test-js-fs", "fs.writeText('/tmp/result.txt', 'hello fs'); print(fs.readText('/tmp/result.txt'));");
         QVERIFY(result.value("success").toBool());
         QCOMPARE(result.value("prints").toString(), QString("hello fs\n"));
 
-        result = executor.execute("eval_javascript", QJsonObject{
-            {"javascript_source_code", "print(fs.readText('/../conversations.json') === '');"},
-        });
+        result = runScript("test-js-fs", "print(fs.readText('/../conversations.json') === '');");
         QVERIFY(result.value("success").toBool());
         QCOMPARE(result.value("prints").toString(), QString("true\n"));
     }

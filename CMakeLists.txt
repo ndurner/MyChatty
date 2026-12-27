@@ -51,11 +51,19 @@ add_library(mychatty_core STATIC
     src/core/SpeechService.h
     src/core/ToolExecutor.cpp
     src/core/ToolExecutor.h
+    src/core/ScriptSession.cpp
+    src/core/ScriptSession.h
     src/core/WebPageText.cpp
     src/core/WebPageText.h
 )
 target_include_directories(mychatty_core PUBLIC src/core)
 target_link_libraries(mychatty_core PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::WebSockets Qt6::WebView)
+
+qt_add_resources(mychatty_core "script_environment"
+    PREFIX "/"
+    BASE "src/core"
+    FILES src/core/ScriptEnvironment.js
+)
 
 qt_add_resources(mychatty_core "web_page_converter"
     PREFIX "/"

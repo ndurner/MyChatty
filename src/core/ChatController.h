@@ -6,6 +6,8 @@
 #include "ConversationStore.h"
 #include "SettingsStore.h"
 #include "SpeechService.h"
+#include "ScriptSession.h"
+#include <QSet>
 
 #include <QObject>
 #include <QTimer>
@@ -149,6 +151,11 @@ private:
 
     ToolBatch toolBatchForResult(const ChatResult &result, ApiProvider provider, int toolDepth) const;
     bool processToolBatch(ToolBatch batch, bool firstApproved = false);
+    void dispatchScriptFetches();
+    void startScriptFetch(ScriptSession::Request fetch);
+    void finishScriptFetch(int id, QVariantMap response, const QString &error = {});
+    void finishScript(const QJsonObject &output);
+    void stopScript();
     void appendToolOutputMessages(const ToolBatch &batch);
     void appendSyntheticCancellation(const QString &callId, ApiProvider provider);
     bool webApprovalRequired(const ToolCall &call, QString *verifiedProvenance = nullptr) const;
@@ -191,6 +198,10 @@ private:
     PendingToolApproval m_pendingToolApproval;
     ChatRequest m_turnRequest;
     std::unique_ptr<ExaSearch> m_exaSearch;
+    std::unique_ptr<ScriptSession> m_script;
+    QList<ScriptSession::Request> m_fetchQueue;
+    QSet<QNetworkReply *> m_fetchReplies;
+    QSet<QString> m_fetchOrigins;
     bool m_conversationWebBrowserAlwaysApproved = false;
     bool m_anthropicSafeguards = false;
     QString m_conversationSystemPrompt;

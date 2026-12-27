@@ -1,0 +1,168 @@
+// Installed once per evaluation. Keep the native QObject wrappers private.
+(function (global, host, store) {
+    "use strict";
+    const home = "/";
+    function print(...values) {
+        host.print(values.map(value => typeof value === "string" ? value : JSON.stringify(value)).join(" "));
+    }
+    function filename(value) {
+        if (typeof value !== "string" || !value.length)
+            throw new TypeError("Expected a non-empty path");
+        return value;
+    }
+    function encoding(name = "utf8") {
+        switch (name.toLowerCase()) {
+        case "utf8": case "utf-8": return "utf8";
+        case "base64": return "base64";
+        case "hex": return "hex";
+        default: throw new TypeError("Expected utf8, base64 or hex");
+        }
+    }
+    function bytes(value) {
+        if (value instanceof ArrayBuffer) return value;
+        if (!ArrayBuffer.isView(value)) throw new TypeError("Expected binary data");
+        const buffer = value.buffer;
+        if (value.byteOffset === 0 && value.byteLength === buffer.byteLength) return buffer;
+        return buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    }
+    // A Buffer is an ordinary Uint8Array with Node-style encoding helpers.
+    function wrap(view) {
+        Object.setPrototypeOf(view, Buffer.prototype);
+        return view;
+    }
+    function Buffer() { throw new TypeError("Use Buffer.from or Buffer.alloc"); }
+    Buffer.prototype = Object.create(Uint8Array.prototype);
+    Buffer.from = function (value, name, length) {
+        if (typeof value === "string")
+            return wrap(new Uint8Array(host.encode(value, encoding(name))));
+        if (value instanceof ArrayBuffer)
+            return wrap(length === undefined ? new Uint8Array(value, name || 0) : new Uint8Array(value, name, length));
+        if (Array.isArray(value) || ArrayBuffer.isView(value))
+            return wrap(new Uint8Array(value));
+        throw new TypeError("Expected text, an array or binary data");
+    };
+    Buffer.alloc = (size, fill = 0) => wrap(new Uint8Array(size).fill(fill));
+    Buffer.isBuffer = value => value instanceof Buffer;
+    Buffer.concat = function (chunks) {
+        const out = Buffer.alloc(chunks.reduce((n, chunk) => n + chunk.length, 0));
+        let offset = 0;
+        for (const chunk of chunks) {
+            out.set(chunk, offset);
+            offset += chunk.length;
+        }
+        return out;
+    };
+    Buffer.prototype.subarray = function (start, end) {
+        return wrap(Uint8Array.prototype.subarray.call(this, start, end));
+    };
+    Buffer.prototype.slice = Buffer.prototype.subarray;
+    Buffer.prototype.toString = function (name, start, end) {
+        const view = start === undefined && end === undefined ? this : this.subarray(start, end);
+        return host.decode(bytes(view), encoding(name));
+    };
+    const bufferModule = Object.freeze({ Buffer });
+    global.Buffer = Buffer;
+    const fs = Object.freeze({
+        existsSync(path) { return store.exists(filename(path)); },
+        readdirSync(path) {
+            if (!store.isDirectory(filename(path)))
+                throw new Error("Cannot list directory: " + path);
+            return Array.from(store.list(path));
+        },
+        readFileSync(path, name) {
+            const data = store.readBytes(filename(path));
+            if (!(data instanceof ArrayBuffer)) throw new Error("Cannot read file: " + path);
+            return name == null ? Buffer.from(data) : host.decode(data, encoding(name));
+        },
+        writeFileSync(path, value, name) {
+            const data = typeof value === "string" ? host.encode(value, encoding(name)) : bytes(value);
+            if (!store.writeBytes(filename(path), data)) throw new Error("Cannot write file: " + path);
+        },
+        mkdirSync(path, options) {
+            if (!store.makeDirectory(filename(path), !!(options && options.recursive)))
+                throw new Error("Cannot create directory: " + path);
+        },
+        unlinkSync(path) {
+            if (!store.remove(filename(path)))
+                throw new Error("Cannot remove file: " + path);
+        },
+        // Compatibility with earlier eval_javascript calls.
+        list(path = home) { return Array.from(store.list(path)); },
+        readText(path) { return store.readText(path) || ""; },
+        writeText(path, text) { return store.writeText(path, text); },
+        exists(path) { return store.exists(path); },
+        remove(path) { return store.remove(path); }
+    });
+
+    function normalize(value) {
+        const absolute = value.startsWith("/");
+        const parts = [];
+        for (const part of value.split("/")) {
+            if (!part || part === ".") continue;
+            if (part === "..") {
+                if (parts.length && parts[parts.length - 1] !== "..") parts.pop();
+                else if (!absolute) parts.push(part);
+            } else parts.push(part);
+        }
+        return (absolute ? "/" : "") + parts.join("/") || ".";
+    }
+    function basename(value) {
+        return value.split("/").filter(Boolean).pop() || "";
+    }
+    const path = Object.freeze({
+        sep: "/", normalize, basename,
+        join(...parts) { return normalize(parts.filter(p => p !== "").join("/")); },
+        dirname(value) {
+            const stripped = value.replace(/\/+$/, "");
+            const end = stripped.lastIndexOf("/");
+            return end > 0 ? stripped.slice(0, end) : value.startsWith("/") ? "/" : ".";
+        },
+        extname(value) {
+            const name = basename(value);
+            const dot = name.lastIndexOf(".");
+            return dot > 0 && name !== ".." ? name.slice(dot) : "";
+        }
+    });
+    const os = Object.freeze({ homedir: () => home });
+    global.fetch = function (url, options) {
+        if (options && Object.keys(options).some(key => key !== "method" || options.method !== "GET"))
+            return Promise.reject(new Error("Only GET without options is supported"));
+        return new Promise((resolve, reject) => {
+            const accepted = host.fetch(String(url), (response, error) => {
+                if (error) {
+                    reject(new Error(error));
+                    return;
+                }
+                const body = response.body;
+                resolve({
+                    url: response.url, status: response.status, redirected: response.redirected,
+                    ok: response.status >= 200 && response.status < 300,
+                    headers: { get: key => response.headers[key.toLowerCase()] || null },
+                    text: () => Promise.resolve(host.decode(body, "utf8")),
+                    json: () => Promise.resolve().then(() => JSON.parse(host.decode(body, "utf8"))),
+                    arrayBuffer: () => Promise.resolve(body.slice(0))
+                });
+            });
+            if (!accepted) reject(new TypeError("Expected an HTTP(S) URL without credentials"));
+        });
+    };
+    global.print = print;
+    global.console = Object.freeze({ log: print });
+    global.fs = fs;
+    global.process = Object.freeze({ env: Object.freeze({ HOME: home }), cwd: () => home });
+    global.require = function (name) {
+        switch (name) {
+        case "node:buffer": case "buffer": return bufferModule;
+        case "node:fs": case "fs": return fs;
+        case "node:path": case "path": return path;
+        case "node:os": case "os": return os;
+        default: throw new Error("Module unavailable: " + name);
+        }
+    };
+    return function observe(promise) {
+        const state = Object.create(null);
+        promise.then(value => { state.value = value; state.done = true; },
+                     error => { state.failed = true; state.error = String(error); state.done = true; });
+        return state;
+    };
+})

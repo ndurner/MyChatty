@@ -241,8 +241,12 @@ tool calls and verdicts in `--json`. The app handles approval and execution.
 The `+` attachment menu contains a Plugins section.
 
 - `Code Interpreter` advertises `eval_javascript`, a local Qt `QJSEngine`
-  sandbox for arithmetic, JSON/date/string processing, and scoped conversation
-  files.
+  runtime with a [Node-style filesystem](docs/code-interpreter.md). Each
+  conversation starts with an empty home that persists on the first write.
+  Scripts can process binary files with Buffer, construct URLs at runtime,
+  and retrieve multiple approved HTTP(S) resources with `Promise.all()`.
+  JavaScript runs on a worker thread with no execution deadline. The Stop
+  button interrupts the script and cancels outstanding downloads.
 - `Web Browser` advertises `open_web_page` and `read_web_page_text`. It opens
   `http`/`https` URLs in a local Qt WebView, converts the rendered DOM to
   GitHub-style Markdown with Turndown and its GFM plugin, and caches that single
