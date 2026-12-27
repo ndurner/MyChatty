@@ -198,9 +198,83 @@ Item {
                     background: Rectangle { radius: 21; color: "transparent" }
                 }
 
+                Button {
+                    id: approvalButton
+                    width: 40
+                    height: 40
+                    padding: 0
+                    visible: addButton.visible
+                    anchors.verticalCenter: parent.verticalCenter
+                    readonly property string mode: controller.approvalMode
+                    readonly property string label: mode === "always" ? "Approve always"
+                                                   : mode === "review" ? "Approve for me" : "Always ask"
+                    Accessible.name: "Tool approvals — " + label
+                    ToolTip.visible: hovered && !approvalMenu.visible
+                    ToolTip.text: Accessible.name
+                    ToolTip.delay: 450
+                    onClicked: approvalMenu.open()
+                    background: Rectangle {
+                        radius: 20
+                        color: approvalButton.down || approvalMenu.visible ? "#e5e9ef" : "transparent"
+                        border.color: approvalButton.visualFocus ? "#325faf" : "transparent"
+                    }
+                    contentItem: Item {
+                        Canvas {
+                            anchors.centerIn: parent
+                            width: 26
+                            height: 28
+                            onPaint: {
+                                const ctx = getContext("2d")
+                                ctx.clearRect(0, 0, width, height)
+                                ctx.beginPath()
+                                ctx.moveTo(13, 2)
+                                ctx.lineTo(23, 6)
+                                ctx.bezierCurveTo(23, 16, 22, 21, 13, 26)
+                                ctx.bezierCurveTo(4, 21, 3, 16, 3, 6)
+                                ctx.closePath()
+                                ctx.lineWidth = 2
+                                ctx.strokeStyle = "#333c48"
+                                ctx.stroke()
+                            }
+                        }
+                        Text {
+                            anchors.centerIn: parent
+                            anchors.verticalCenterOffset: -1
+                            text: approvalButton.mode === "always" ? "✓" : approvalButton.mode === "review" ? "✦" : "?"
+                            color: approvalButton.mode === "always" ? "#ad410a" : approvalButton.mode === "review" ? "#315ac3" : "#333c48"
+                            font.pixelSize: 16
+                            font.bold: true
+                        }
+                    }
+                    Menu {
+                        id: approvalMenu
+                        y: -height - 6
+                        width: 244
+                        MenuItem { text: "Tool approvals · This chat"; enabled: false }
+                        MenuItem {
+                            text: "Approve always"
+                            checkable: true
+                            checked: approvalButton.mode === "always"
+                            onTriggered: controller.approvalMode = "always"
+                        }
+                        MenuItem {
+                            text: "Approve for me"
+                            checkable: true
+                            checked: approvalButton.mode === "review"
+                            onTriggered: controller.approvalMode = "review"
+                        }
+                        MenuItem {
+                            text: "Always ask"
+                            checkable: true
+                            checked: approvalButton.mode === "ask"
+                            onTriggered: controller.approvalMode = "ask"
+                        }
+                    }
+                }
+
                 TextArea {
                     id: textArea
-                    width: Math.max(0, parent.width - (addButton.visible ? addButton.width + 8 : 0) - micButton.width - sendButton.width - 24)
+                    width: Math.max(0, parent.width - (addButton.visible ? addButton.width + approvalButton.width + micButton.width + 32 : 8) - sendButton.width)
                     // Grow with content until the composer box hits its cap,
                     // then become a viewport of exactly the remaining space.
                     height: Math.min(implicitHeight, composerBox.height - 22)

@@ -63,6 +63,37 @@ fs.writeFileSync("data.bin", bytes);
 print(fs.readFileSync("data.bin").toString("base64"));
 ```
 
+## Tool approvals
+
+Use the shield next to **+**. The mode resets to **Always ask** when you
+open, start or fork a chat. Switching modes clears current host grants
+and the chat's browser grant. Explicit global Web Browser permissions and
+verified user or search URLs remain independent of JavaScript permissions.
+
+- **Always ask** (?) pauses before each script and unapproved GET.
+- **Approve for me** (sparkle) uses Luna on OpenAI or Jev on OpenRouter
+  through the current account's Decisions API. This incurs separate API usage.
+  Reviews include user turns and the proposed action. Each earlier successful
+  JavaScript call includes its source and printed output. For outputs over
+  1,024 characters, only the first 768 and last 256 characters are sent.
+  GET checks include the resolved URL and current script. Code, URLs and
+  printed output can contain private information. Other providers and failed
+  reviews fall back to asking.
+- **Approve always** (check) runs enabled scripts, downloads and browser
+  opens without these prompts. Provider-mandated reviews still apply.
+
+**Yes, and approve for me** accepts the displayed action and enables automatic review
+for subsequent checks. A score of 70% or higher passes automatically. Below
+30%, the prompt shows a red warning. The score estimates whether the action
+is safe and consistent with the request. It does not measure expected damage.
+
+Tool cards show the reviewer and lowest safety score for each call. Expand a card
+to see individual script, GET and redirect scores and whether the reviewer approved
+each action automatically. Scores are saved with the local conversation.
+The review log stores only the host for GETs, without URL paths or queries.
+Calls without a score have no badge. Earlier automatic approvals cannot
+be reconstructed from the saved chat.
+
 ## Web retrieval and text search
 
 Call `fetch(url)` with a literal URL or one computed at runtime. MyChatty
@@ -71,7 +102,7 @@ plugin's Always setting is independent.
 
 - **Yes** allows one GET.
 - **Allow host** allows GETs to the same scheme, host and port until you
-  leave the chat. Each redirect target goes through the same checks.
+  switch modes or leave the chat. Each redirect target goes through the same checks.
 - **No** rejects the individual Promise. Use `.catch()` to handle a denial.
 
 The controller shows one approval at a time. Approved downloads can run

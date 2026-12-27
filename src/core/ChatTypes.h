@@ -43,6 +43,7 @@ struct ChatMessage {
     QJsonObject approval;
     QJsonArray rawOutputItems;
     QJsonArray toolIndicators;
+    QJsonArray toolReviews; // Local metadata, never included in the model transcript.
     QJsonObject rawResponse;
     bool streaming = false;
 

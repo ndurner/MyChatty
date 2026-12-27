@@ -275,6 +275,7 @@ QJsonObject ChatSerializer::messageToStoreJson(const ChatMessage &message)
         {"attachments", attachments},
         {"rawOutputItems", message.rawOutputItems},
         {"toolIndicators", message.toolIndicators},
+        {"toolReviews", message.toolReviews},
         {"rawResponse", message.rawResponse},
     };
 }
@@ -294,6 +295,8 @@ ChatMessage ChatSerializer::messageFromStoreJson(const QJsonObject &object)
     message.approval = object.value("approval").toObject();
     message.rawOutputItems = object.value("rawOutputItems").toArray();
     message.toolIndicators = object.value("toolIndicators").toArray();
+    message.toolReviews = object.contains("toolReviews") ? object.value("toolReviews").toArray()
+                                                        : object.value("lunaReviews").toArray();
     message.rawResponse = object.value("rawResponse").toObject();
 
     for (const auto &attachmentValue : object.value("attachments").toArray()) {

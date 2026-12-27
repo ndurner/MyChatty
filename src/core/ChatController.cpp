@@ -4,6 +4,7 @@
 #include "ChatSerializer.h"
 #include "ConversationFileStore.h"
 #include "ToolExecutor.h"
+#include "DecisionReview.h"
 
 #include <QClipboard>
 #include <QDir>
@@ -330,7 +331,7 @@ void ChatController::refreshAnthropicOptions()
 
 QVariantList ChatController::effortOptions() const
 {
-    return ModelCatalog::effortOptionsForModel(selectedModelInfo());
+    return ModelCatalog::effortOptionsForModel(selectedModelInfo(), m_selectedReasoningMode == "Pro");
 }
 
 QString ChatController::selectedModel() const
@@ -521,6 +522,8 @@ void ChatController::setSelectedReasoningMode(const QString &value)
         return;
     }
     m_selectedReasoningMode = normalized;
+    normalizeSelectedEffort();
+    emit effortOptionsChanged();
     emit selectedReasoningModeChanged();
     emit selectorLabelChanged();
 }
@@ -1020,6 +1023,7 @@ ChatController::ToolBatch ChatController::toolBatchForResult(const ChatResult &r
     ToolBatch batch;
     batch.provider = provider;
     batch.depth = toolDepth;
+    batch.assistantRow = m_streamAssistantRow;
     batch.remainingCalls = protocolAdapter(provider).extractToolCalls(result);
     return batch;
 }
@@ -1048,7 +1052,9 @@ bool ChatController::processToolBatch(ToolBatch batch, bool firstApproved)
                 call.reviewReason.clear();
         }
         QString verifiedProvenance;
-        if (!approved && (webApprovalRequired(call, &verifiedProvenance) || !call.reviewReason.isEmpty())) {
+        if (!approved && (!call.reviewReason.isEmpty()
+                          || (m_approvalMode != "always" && (call.name == "eval_javascript"
+                              || webApprovalRequired(call, &verifiedProvenance))))) {
             requestToolApproval(std::move(batch), call, verifiedProvenance);
             return true;
         }
@@ -1102,6 +1108,13 @@ static QString fetchOrigin(const QUrl &url)
 
 void ChatController::stopScript()
 {
+    if (m_reviewReply) {
+        auto *reply = m_reviewReply.data();
+        m_reviewReply.clear();
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
     if (auto *session = m_script.release()) {
         session->disconnect(this);
         session->cancel();
@@ -1117,29 +1130,32 @@ void ChatController::stopScript()
 
 void ChatController::dispatchScriptFetches()
 {
-    // A prompt for one origin must not delay already approved downloads.
-    for (auto it = m_fetchQueue.begin(); it != m_fetchQueue.end();) {
-        if (m_fetchOrigins.contains(fetchOrigin(it->url))) {
+    // Keep the exact request under review at the head, even if the user
+    // switches modes. Previously granted origins can still run concurrently.
+    const bool waiting = m_reviewReply || !m_pendingToolApproval.approvalId.isEmpty();
+    if (m_fetchQueue.isEmpty())
+        return;
+    auto it = m_fetchQueue.begin();
+    if (waiting)
+        ++it;
+    while (it != m_fetchQueue.end()) {
+        if (m_approvalMode == "always" || m_fetchOrigins.contains(fetchOrigin(it->url))) {
             startScriptFetch(*it);
             it = m_fetchQueue.erase(it);
         } else {
             ++it;
         }
     }
-    if (m_fetchQueue.isEmpty() || !m_pendingToolApproval.approvalId.isEmpty())
+    if (waiting || m_fetchQueue.isEmpty())
         return;
 
     const auto &fetch = m_fetchQueue.first();
-    m_pendingToolApproval.approvalId = newId("approval");
-    ChatMessage message;
-    message.id = newId("msg");
-    message.role = "assistant";
-    message.createdAt = QDateTime::currentDateTimeUtc();
-    message.approval = {{"id", m_pendingToolApproval.approvalId}, {"type", "script_fetch"},
-                        {"status", "pending"}, {"url", fetch.url.toString(QUrl::FullyEncoded)},
-                        {"origin", fetchOrigin(fetch.url)}, {"redirect", fetch.redirects > 0}};
-    m_messages.append(message);
-    emit toolApprovalRequested(m_messages.rowCount() - 1);
+    const QString url = fetch.url.toString(QUrl::FullyEncoded);
+    const QString script = m_pendingToolApproval.call.arguments.value("javascript_source_code").toString();
+    reviewApproval({{"type", "script_fetch"}, {"url", url}, {"origin", fetchOrigin(fetch.url)},
+                    {"redirect", fetch.redirects > 0}},
+                   QStringLiteral("HTTP GET %1%2 requested by this JavaScript:\n%3")
+                       .arg(url, fetch.redirects ? " (redirect)" : "", script));
 }
 
 void ChatController::finishScriptFetch(int id, QVariantMap response, const QString &error)
@@ -1238,30 +1254,121 @@ void ChatController::requestToolApproval(ToolBatch batch, const ToolCall &call, 
 {
     m_pendingToolApproval = {};
     m_pendingToolApproval.active = true;
-    m_pendingToolApproval.approvalId = newId(QStringLiteral("approval"));
     m_pendingToolApproval.call = call;
     m_pendingToolApproval.batch = std::move(batch);
 
-    const QUrl url(call.arguments.value(QStringLiteral("url")).toString());
-    ChatMessage approvalMessage;
-    approvalMessage.id = newId("msg");
-    approvalMessage.role = "assistant";
-    approvalMessage.createdAt = QDateTime::currentDateTimeUtc();
-    approvalMessage.approval = QJsonObject{
-        {QStringLiteral("id"), m_pendingToolApproval.approvalId},
-        {QStringLiteral("type"), QStringLiteral("open_web_page")},
-        {QStringLiteral("status"), QStringLiteral("pending")},
-        {QStringLiteral("url"), url.toString()},
-        {QStringLiteral("host"), url.host().toLower()},
-        {QStringLiteral("verified_provenance"), verifiedProvenance},
-    };
-    if (!call.reviewReason.isEmpty()) {
-        approvalMessage.approval["type"] = "tool_review";
-        approvalMessage.approval["tool"] = call.name;
-        approvalMessage.approval["reason"] = call.reviewReason;
-        approvalMessage.approval["arguments"] = QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Indented));
+    const bool script = call.name == "eval_javascript";
+    const QString action = script ? call.arguments.value("javascript_source_code").toString()
+        : call.name + " " + QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact));
+    if (script || !call.reviewReason.isEmpty()) {
+        reviewApproval({{"type", "tool_review"}, {"tool", call.name}, {"reason", call.reviewReason},
+                        {"arguments", action}}, action, !call.reviewReason.isEmpty());
+    } else {
+        const QUrl url(call.arguments.value("url").toString());
+        reviewApproval({{"type", "open_web_page"}, {"url", url.toString()}, {"host", url.host().toLower()},
+                        {"verified_provenance", verifiedProvenance}}, action);
     }
-    m_messages.append(approvalMessage);
+}
+
+void ChatController::setApprovalMode(const QString &mode)
+{
+    if ((mode != "ask" && mode != "review" && mode != "always") || m_approvalMode == mode)
+        return;
+    m_approvalMode = mode;
+    m_conversationWebBrowserAlwaysApproved = false;
+    m_fetchOrigins.clear();
+    emit approvalModeChanged();
+}
+
+void ChatController::reviewApproval(QJsonObject approval, const QString &action, bool mandatory)
+{
+    if (mandatory || m_approvalMode != "review") {
+        showApproval(approval);
+        return;
+    }
+    const auto provider = m_pendingToolApproval.batch.provider;
+    const bool router = provider == ApiProvider::OpenRouterChat;
+    if (router || provider == ApiProvider::OpenAIResponses)
+        approval["reviewer"] = router ? "Jev" : "Luna";
+    // Never forward a conversation or key to a different provider.
+    if ((!router && provider != ApiProvider::OpenAIResponses) || m_turnRequest.apiKey.trimmed().isEmpty()
+        || action.trimmed().isEmpty()) {
+        approval["reviewUnavailable"] = true;
+        showApproval(approval);
+        return;
+    }
+    const auto body = DecisionReview::payload(provider, m_messages.messages(),
+                                          m_pendingToolApproval.batch.completedOutputs, action);
+    QNetworkRequest request(QUrl(router ? "https://openrouter.ai/api/v1/decisions"
+                                        : "https://api.openai.com/v1/decisions"));
+    request.setRawHeader("Authorization", "Bearer " + m_turnRequest.apiKey.trimmed().toUtf8());
+    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setTransferTimeout(15000);
+    auto *reply = m_network->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_reviewReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, provider, approval]() mutable {
+        reply->deleteLater();
+        if (m_reviewReply != reply)
+            return;
+        m_reviewReply.clear();
+        std::optional<double> score;
+        if (reply->error() == QNetworkReply::NoError
+            && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200)
+            score = DecisionReview::score(provider, QJsonDocument::fromJson(reply->readAll()).object());
+        if (score) {
+            const bool automatic = m_approvalMode == "review" && *score >= DecisionReview::AutoApprove;
+            const bool fetch = approval.value("type") == "script_fetch";
+            const int row = m_pendingToolApproval.batch.assistantRow;
+            if (auto *message = assistantMessageAt(row)) {
+                QJsonObject review{{"callId", m_pendingToolApproval.call.id},
+                                   {"type", approval.value("type")},
+                                   {"reviewer", approval.value("reviewer")},
+                                   {"safetyScore", *score}, {"automatic", automatic}};
+                if (fetch) {
+                    // Query strings can contain sensitive data. Store only the host.
+                    review["host"] = QUrl(approval.value("url").toString()).host();
+                    review["redirect"] = approval.value("redirect");
+                }
+                message->toolReviews.append(review);
+                m_messages.update(row, *message);
+            }
+            if (automatic) {
+                approvePending(fetch);
+                return;
+            }
+            approval["safetyScore"] = *score;
+            approval["highRisk"] = *score < DecisionReview::Warn;
+        } else {
+            approval["reviewUnavailable"] = true;
+        }
+        showApproval(approval);
+    });
+}
+
+void ChatController::approvePending(bool fetch)
+{
+    if (fetch) {
+        startScriptFetch(m_fetchQueue.takeFirst());
+        dispatchScriptFetches();
+        return;
+    }
+    auto pending = std::exchange(m_pendingToolApproval, {});
+    pending.batch.remainingCalls.prepend(pending.call);
+    processToolBatch(std::move(pending.batch), true);
+}
+
+void ChatController::showApproval(QJsonObject approval)
+{
+    m_pendingToolApproval.approvalId = newId("approval");
+    approval["id"] = m_pendingToolApproval.approvalId;
+    approval["status"] = "pending";
+    ChatMessage message;
+    message.id = newId("msg");
+    message.role = "assistant";
+    message.createdAt = QDateTime::currentDateTimeUtc();
+    message.approval = approval;
+    m_messages.append(message);
     emit toolApprovalRequested(m_messages.rowCount() - 1);
     setToast(QStringLiteral("Tool approval needed."));
 }
@@ -1374,7 +1481,7 @@ void ChatController::amendUserMessage(int row, const QString &text)
 
 void ChatController::forkConversation(int row)
 {
-    if (m_client || m_exaSearch || m_script) {
+    if (m_client || m_exaSearch || m_script || m_reviewReply) {
         retireClient();
     }
     resetStreamBuffer();
@@ -1398,6 +1505,7 @@ void ChatController::forkConversation(int row)
 
     const QString previousConversationId = m_currentConversationId;
     m_currentConversationId = newId("conv");
+    setApprovalMode("ask");
     m_fetchOrigins.clear();
     m_conversationWebBrowserAlwaysApproved = false;
     m_messages.setMessages(forkedMessages);
@@ -1439,7 +1547,7 @@ void ChatController::resolveToolApproval(int row, const QString &decision)
     const bool denied = normalized == QStringLiteral("no");
     const bool browser = message.approval.value("type") == "open_web_page";
     const bool fetch = message.approval.value("type") == "script_fetch";
-    if (!denied && normalized != "yes" && !(browser && normalized == "always") && !(fetch && normalized == "origin"))
+    if (!denied && normalized != "yes" && normalized != "review" && !(browser && normalized == "always") && !(fetch && normalized == "origin"))
         return;
     QJsonObject approval = message.approval;
     approval[QStringLiteral("status")] = denied ? QStringLiteral("denied") : QStringLiteral("approved");
@@ -1447,38 +1555,30 @@ void ChatController::resolveToolApproval(int row, const QString &decision)
     message.approval = approval;
     m_messages.update(row, message);
 
-    if (fetch) {
-        const auto request = m_fetchQueue.takeFirst();
-        m_pendingToolApproval.approvalId.clear();
-        if (denied) {
-            finishScriptFetch(request.id, {}, "User denied fetch");
-        } else {
-            if (normalized == "origin")
-                m_fetchOrigins.insert(fetchOrigin(request.url));
-            startScriptFetch(request);
-            dispatchScriptFetches();
-        }
-        return;
-    }
-
-    const PendingToolApproval pending = m_pendingToolApproval;
-    m_pendingToolApproval = {};
-
-    if (normalized == QStringLiteral("always")) {
+    m_pendingToolApproval.approvalId.clear();
+    if (normalized == "review")
+        setApprovalMode("review");
+    if (normalized == "always") {
         m_conversationWebBrowserAlwaysApproved = true;
         persistCurrentConversation();
     }
-
-    ToolBatch batch = pending.batch;
-    if (denied) {
-        const QJsonObject output{{"success", false}, {"error", browser
-            ? QStringLiteral("User denied Web Browser access to this URL")
-            : QStringLiteral("User denied the tool call.")}};
-        batch.completedOutputs.append(protocolAdapter(batch.provider).serializeToolOutput(pending.call.id, output));
-    } else {
-        batch.remainingCalls.prepend(pending.call);
+    if (!denied) {
+        if (normalized == "origin")
+            m_fetchOrigins.insert(fetchOrigin(m_fetchQueue.first().url));
+        approvePending(fetch);
+        return;
     }
-    processToolBatch(std::move(batch), !denied);
+    if (fetch) {
+        finishScriptFetch(m_fetchQueue.takeFirst().id, {}, "User denied fetch");
+        return;
+    }
+    auto pending = std::exchange(m_pendingToolApproval, {});
+    const QJsonObject output{{"success", false}, {"error", browser
+        ? QStringLiteral("User denied Web Browser access to this URL")
+        : QStringLiteral("User denied the tool call.")}};
+    pending.batch.completedOutputs.append(protocolAdapter(pending.batch.provider)
+        .serializeToolOutput(pending.call.id, output));
+    processToolBatch(std::move(pending.batch));
 }
 
 void ChatController::ensureCurrentConversationId()
@@ -1502,7 +1602,7 @@ void ChatController::importAttachmentsToWorkspace(const QList<Attachment> &attac
 
 void ChatController::newChat()
 {
-    if (m_client || m_exaSearch || m_script) {
+    if (m_client || m_exaSearch || m_script || m_reviewReply) {
         retireClient();
     }
     resetStreamBuffer();
@@ -1513,6 +1613,7 @@ void ChatController::newChat()
     setBusy(false);
     m_currentConversationId.clear();
     m_conversationBaseEffort.clear();
+    setApprovalMode("ask");
     m_fetchOrigins.clear();
     m_conversationWebBrowserAlwaysApproved = false;
     setAnthropicSafeguards(m_settings && m_settings->defaultAnthropicSafeguards());
@@ -1526,7 +1627,7 @@ void ChatController::loadConversation(const QString &id)
 {
     for (const Conversation &conversation : m_conversations) {
         if (conversation.id == id) {
-            if (m_client || m_exaSearch || m_script)
+            if (m_client || m_exaSearch || m_script || m_reviewReply)
                 retireClient();
             setBusy(false);
             resetStreamBuffer();
@@ -1535,6 +1636,7 @@ void ChatController::loadConversation(const QString &id)
             m_pendingSteeringPrompts.clear();
             emit queuedPromptsChanged();
             m_currentConversationId = conversation.id;
+            setApprovalMode("ask");
             m_fetchOrigins.clear();
             m_conversationWebBrowserAlwaysApproved = conversation.webBrowserAlwaysApproved;
             m_anthropicSafeguards = conversation.anthropicSafeguards.value_or(m_settings && m_settings->defaultAnthropicSafeguards());
@@ -1706,7 +1808,7 @@ void ChatController::clearToast()
 
 void ChatController::loadDemoConversation()
 {
-    if (m_client || m_exaSearch || m_script) {
+    if (m_client || m_exaSearch || m_script || m_reviewReply) {
         retireClient();
     }
     resetStreamBuffer();
@@ -1717,6 +1819,7 @@ void ChatController::loadDemoConversation()
     setBusy(false);
     m_currentConversationId.clear();
     m_conversationBaseEffort.clear();
+    setApprovalMode("ask");
     m_fetchOrigins.clear();
     m_conversationWebBrowserAlwaysApproved = false;
     setAnthropicSafeguards(m_settings && m_settings->defaultAnthropicSafeguards());

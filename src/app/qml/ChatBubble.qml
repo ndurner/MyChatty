@@ -235,6 +235,12 @@ Item {
                     model: root.toolCalls
                     delegate: Rectangle {
                         id: toolCard
+                        readonly property var reviews: modelData.reviews || []
+                        readonly property string reviewer: reviews.length ? (reviews[0].reviewer || "Luna") : ""
+                        readonly property real lowestScore: modelData.minimumSafetyScore ?? 1
+                        function scoreLabel(score) {
+                            return (Math.floor(score * 10000 + 1e-8) / 100) + "%"
+                        }
                         width: parent.width
                         implicitHeight: toolHeader.height + (detailLoader.active ? detailLoader.height + 10 : 0)
                         height: implicitHeight
@@ -269,13 +275,22 @@ Item {
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
                                     Text {
-                                        width: parent.width - 44
+                                        width: Math.max(0, parent.width - 48 - (scoreBadge.visible ? scoreBadge.width + 8 : 0))
                                         text: modelData.isOutput ? modelData.label : "Used tool " + modelData.label + (modelData.hasOutput ? " · result" : "")
                                         color: "#3d4756"
                                         font.pixelSize: 15
                                         font.weight: Font.DemiBold
                                         elide: Text.ElideRight
                                         anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    Text {
+                                        id: scoreBadge
+                                        visible: toolCard.reviews.length > 0
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: toolCard.reviewer + (toolCard.reviews.length > 1 ? " min " : " ") + toolCard.scoreLabel(toolCard.lowestScore)
+                                        color: toolCard.lowestScore < 0.30 ? "#9b1c1c" : toolCard.lowestScore < 0.70 ? "#805000" : "#126447"
+                                        font.pixelSize: 13
+                                        font.weight: Font.DemiBold
                                     }
                                     Text {
                                         text: toolCard.expanded ? "▴" : "▾"
@@ -306,6 +321,22 @@ Item {
                                             anchors.top: parent.top
                                             anchors.margins: 9
                                             spacing: 10
+                                            Repeater {
+                                                model: toolCard.reviews
+                                                delegate: Text {
+                                                    required property var modelData
+                                                    width: toolDetailsColumn.width
+                                                    textFormat: Text.PlainText
+                                                    wrapMode: Text.Wrap
+                                                    font.pixelSize: 13
+                                                    color: modelData.safetyScore < 0.30 ? "#9b1c1c" : "#26313f"
+                                                    readonly property string action: modelData.type === "script_fetch"
+                                                        ? (modelData.redirect ? "Redirect · " : "GET · ") + modelData.host
+                                                        : "Tool call"
+                                                    text: action + " · " + (modelData.reviewer || "Luna") + " " + toolCard.scoreLabel(modelData.safetyScore)
+                                                          + (modelData.automatic ? " · Auto-approved" : " · Manual review")
+                                                }
+                                            }
                                             Column {
                                                 visible: !modelData.isOutput
                                                 width: parent.width
@@ -367,14 +398,15 @@ Item {
 
             Rectangle {
                 id: approvalBox
+                readonly property bool warning: !!root.approval && root.approval.status === "pending" && !!root.approval.highRisk
                 readonly property bool reviewing: !!root.approval && root.approval.type === "tool_review"
                 readonly property bool fetching: !!root.approval && root.approval.type === "script_fetch"
                 visible: fetching || reviewing || (!!root.approval && root.approval.type === "open_web_page")
                 width: parent.width
                 implicitHeight: approvalColumn.implicitHeight + 20
                 radius: 8
-                color: "#fff4d8"
-                border.color: "#ead79c"
+                color: warning ? "#ffeded" : "#fff4d8"
+                border.color: warning ? "#c13636" : "#ead79c"
 
                 Column {
                     id: approvalColumn
@@ -403,9 +435,22 @@ Item {
                         wrapMode: Text.Wrap
                     }
 
+                    Text {
+                        visible: !!root.approval.reviewUnavailable || root.approval.safetyScore !== undefined
+                        width: parent.width
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        color: approvalBox.warning ? "#9b1c1c" : "#4c3a00"
+                        font.weight: Font.DemiBold
+                        font.pixelSize: 13
+                        text: root.approval.reviewUnavailable ? (root.approval.reviewer || "Automatic") + " review unavailable. Check this action yourself."
+                              : (approvalBox.warning ? "Potentially unsafe · " : "")
+                                + (root.approval.reviewer || "Luna") + " safety score " + Math.floor(100 * (root.approval.safetyScore || 0)) + "%"
+                    }
+
                     SelectableTextEdit {
                         width: parent.width
-                        text: approvalBox.reviewing ? root.approval.reason + "\n\n" + root.approval.arguments
+                        text: approvalBox.reviewing ? (root.approval.reason ? root.approval.reason + "\n\n" : "") + root.approval.arguments
                                                     : root.approval.url || ""
                         textFormat: TextEdit.PlainText
                         wrapMode: TextEdit.Wrap
@@ -421,7 +466,7 @@ Item {
                         width: parent.width
                         textFormat: Text.PlainText
                         wrapMode: Text.Wrap
-                        text: approvalBox.fetching ? "Allow host covers all GET requests to " + root.approval.origin + " until you leave this chat." : ""
+                        text: approvalBox.fetching ? "Allow host covers all GET requests to " + root.approval.origin + " until you switch modes or leave this chat." : ""
                         color: "#4c3a00"
                         font.pixelSize: 13
                     }
@@ -441,8 +486,14 @@ Item {
                             background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
                         }
                         Button {
+                            visible: controller.approvalMode !== "review"
+                            text: "Yes, and approve for me"
+                            onClicked: controller.resolveToolApproval(root.index, "review")
+                            background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
+                        }
+                        Button {
                             visible: !approvalBox.reviewing
-                            text: approvalBox.fetching ? "Allow host" : "Always"
+                            text: approvalBox.fetching ? "Allow host" : "Allow browser for chat"
                             onClicked: controller.resolveToolApproval(root.index, approvalBox.fetching ? "origin" : "always")
                             background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
                         }

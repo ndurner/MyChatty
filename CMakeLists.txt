@@ -20,6 +20,8 @@ add_library(mychatty_core STATIC
     src/core/ApiProtocolAdapter.h
     src/core/ChatController.cpp
     src/core/ChatController.h
+    src/core/DecisionReview.cpp
+    src/core/DecisionReview.h
     src/core/ChatMessageModel.cpp
     src/core/ChatMessageModel.h
     src/core/ChatSerializer.cpp

@@ -39,10 +39,13 @@ class ChatController : public QObject {
     Q_PROPERTY(QString selectorLabel READ selectorLabel NOTIFY selectorLabelChanged)
     Q_PROPERTY(QString selectedMenuTitle READ selectedMenuTitle NOTIFY selectedModelChanged)
     Q_PROPERTY(bool anthropicSafeguards READ anthropicSafeguards WRITE setAnthropicSafeguards NOTIFY anthropicSafeguardsChanged)
+    Q_PROPERTY(QString approvalMode READ approvalMode WRITE setApprovalMode NOTIFY approvalModeChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString toast READ toast NOTIFY toastChanged)
     Q_PROPERTY(int queuedPromptCount READ queuedPromptCount NOTIFY queuedPromptsChanged)
 public:
+    QString approvalMode() const { return m_approvalMode; }
+    void setApprovalMode(const QString &mode);
     explicit ChatController(SettingsStore *settings, QObject *parent = nullptr);
 
     QAbstractItemModel *messages();
@@ -101,6 +104,7 @@ signals:
     void selectedReasoningModeChanged();
     void selectorLabelChanged();
     void anthropicSafeguardsChanged();
+    void approvalModeChanged();
     void busyChanged();
     void toastChanged();
     void queuedPromptsChanged();
@@ -138,6 +142,7 @@ private:
     struct ToolBatch {
         ApiProvider provider = ApiProvider::OpenRouterChat;
         int depth = 0;
+        int assistantRow = -1;
         QList<ToolCall> remainingCalls;
         QJsonArray completedOutputs;
     };
@@ -151,6 +156,9 @@ private:
 
     ToolBatch toolBatchForResult(const ChatResult &result, ApiProvider provider, int toolDepth) const;
     bool processToolBatch(ToolBatch batch, bool firstApproved = false);
+    void reviewApproval(QJsonObject approval, const QString &action, bool mandatory = false);
+    void showApproval(QJsonObject approval);
+    void approvePending(bool fetch);
     void dispatchScriptFetches();
     void startScriptFetch(ScriptSession::Request fetch);
     void finishScriptFetch(int id, QVariantMap response, const QString &error = {});
@@ -196,6 +204,8 @@ private:
     ApiProvider m_pendingCompletionProvider = ApiProvider::OpenRouterChat;
     int m_pendingCompletionToolDepth = 0;
     PendingToolApproval m_pendingToolApproval;
+    QString m_approvalMode = "ask";
+    QPointer<QNetworkReply> m_reviewReply;
     ChatRequest m_turnRequest;
     std::unique_ptr<ExaSearch> m_exaSearch;
     std::unique_ptr<ScriptSession> m_script;

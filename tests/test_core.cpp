@@ -8,6 +8,7 @@
 #include "ChatTypes.h"
 #include "MarkdownRenderer.h"
 #include "ModelCatalog.h"
+#include "DecisionReview.h"
 #include "OpenaiResponsesAPI.h"
 #include "SseParser.h"
 #include "ScriptSession.h"
@@ -162,6 +163,12 @@ public:
     static bool continueAfterToolCalls(ChatController &controller, const ChatResult &result, ApiProvider provider)
     {
         return controller.continueAfterToolCalls(result, provider, 0);
+    }
+
+    // Exercise the fetch/abort layer after the initial script was approved.
+    static bool startApprovedScript(ChatController &controller, const ChatResult &result)
+    {
+        return controller.processToolBatch(controller.toolBatchForResult(result, ApiProvider::OpenAIResponses, 0), true);
     }
 
     static QString conversationId(const ChatController &controller)
@@ -603,6 +610,7 @@ private slots:
     void anthropicToolBatchRequiresExplicitReview()
     {
         ChatController controller(nullptr);
+        controller.setApprovalMode("always");
         ChatControllerTestAccess::useProbeClient(controller);
         ChatRequest request;
         request.model = ModelCatalog::anthropicModel("fixture");
@@ -733,25 +741,26 @@ private slots:
 
     void modelCatalogContainsRequestedModels()
     {
-        const ModelInfo astra = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "Astra");
-        QCOMPARE(astra.apiModel, QString("gpt-6-astra"));
-        QVERIFY(ModelCatalog::supportsMidTurnSteering(astra));
-        QVERIFY(!ModelCatalog::supportsProReasoning(astra));
-        QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenAI", "5.6 Sol").apiModel,
-                 QString("gpt-5.6-sol"));
-        QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenAI", "5.6 Terra").apiModel,
-                 QString("gpt-5.6-terra"));
-        QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenAI", "5.6 Luna").apiModel,
-                 QString("gpt-5.6-luna"));
-        QCOMPARE(ModelCatalog::modelForDisplayName("5.5").apiModel, QString("gpt-5.5"));
-        QCOMPARE(ModelCatalog::modelForDisplayName("5.4-mini").apiModel, QString("gpt-5.4-mini"));
-        QCOMPARE(ModelCatalog::modelForDisplayName("5.5 Pro").apiModel, QString("gpt-5.5-pro"));
+        for (const QString &provider : {QStringLiteral("OpenAI"), QStringLiteral("OpenRouter")}) {
+            const bool direct = provider == "OpenAI";
+            QStringList visible;
+            for (const QVariant &row : ModelCatalog::modelOptionsForProvider(provider))
+                visible.append(row.toMap().value("displayName").toString());
+            const QStringList family{"6.3 Astra", "6.2 Sol", "6.1 Terra", "6 Luna"};
+            QCOMPARE(visible.mid(0, 4), family);
+            for (const QString &name : family) {
+                const auto model = ModelCatalog::modelForProviderAndDisplayName(provider, name);
+                const QString id = (direct ? "gpt-" : "openai/gpt-") + name.toLower().replace(' ', '-');
+                QCOMPARE(model.apiModel, id);
+                QCOMPARE(ModelCatalog::supportsMidTurnSteering(model), direct);
+                QCOMPARE(ModelCatalog::supportsProReasoning(model), name != "6.3 Astra");
+            }
+            QVERIFY(!visible.contains("5.6 Sol"));
+            QVERIFY(!visible.contains("Gemini 3.5 Flash"));
+        }
+        // Older conversations still resolve to their original route.
         QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "5.6 Sol").apiModel,
                  QString("openai/gpt-5.6-sol"));
-        QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "5.6 Terra").apiModel,
-                 QString("openai/gpt-5.6-terra"));
-        QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "5.6 Luna").apiModel,
-                 QString("openai/gpt-5.6-luna"));
         const ModelInfo glm = ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "GLM-5.3", "PRC");
         QCOMPARE(glm.apiModel, QString("z-ai/glm-5.3"));
         QCOMPARE(glm.provider, ApiProvider::OpenRouterChat);
@@ -819,18 +828,26 @@ private slots:
         QVERIFY(gemma.supportsImages);
         QVERIFY(!gemma.supportsFiles);
 
-        const ModelInfo flash = ModelCatalog::modelForDisplayName("Gemini 3.5 Flash");
-        QCOMPARE(flash.apiModel, QString("google/gemini-3.5-flash"));
-        QCOMPARE(flash.provider, ApiProvider::OpenRouterChat);
-        QVERIFY(flash.supportsFiles);
-
-        const ModelInfo flashLite = ModelCatalog::modelForDisplayName("Gemini Flash Lite");
-        QCOMPARE(flashLite.apiModel, QString("google/gemini-3.1-flash-lite"));
-        QVERIFY(flashLite.supportsFiles);
-
-        const ModelInfo geminiPro = ModelCatalog::modelForDisplayName("Gemini Pro Latest");
-        QCOMPARE(geminiPro.apiModel, QString("~google/gemini-pro-latest"));
-        QVERIFY(geminiPro.supportsFiles);
+        const QStringList gemini{"Gemini 4 Neon", "Gemini 4 Carbon", "Gemini Helium"};
+        QStringList visibleGemini;
+        for (const QVariant &row : ModelCatalog::modelOptionsForProvider("OpenRouter")) {
+            const QString name = row.toMap().value("displayName").toString();
+            if (name.startsWith("Gemini"))
+                visibleGemini.append(name);
+        }
+        QCOMPARE(visibleGemini, gemini);
+        QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "Gemini 4 Hydrogen").apiModel,
+                 QString("google/gemini-4-hydrogen"));
+        QCOMPARE(ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "Gemini 4 Argon").apiModel,
+                 QString("google/gemini-4-argon"));
+        for (const QString &name : gemini) {
+            const auto model = ModelCatalog::modelForDisplayName(name);
+            QCOMPARE(model.apiModel, "google/" + name.toLower().replace(' ', '-'));
+            QCOMPARE(model.provider, ApiProvider::OpenRouterChat);
+            QVERIFY(model.supportsImages && model.supportsFiles);
+        }
+        QCOMPARE(ModelCatalog::modelForDisplayName("Gemini Flash Lite").apiModel,
+                 QString("google/gemini-3.1-flash-lite"));
 
         const ModelInfo gptOss = ModelCatalog::modelForDisplayName("GPT OSS 20B");
         QCOMPARE(gptOss.apiModel, QString("openai/gpt-oss-20b"));
@@ -853,7 +870,7 @@ private slots:
         QCOMPARE(ModelCatalog::openAIReasoningEffort(QStringLiteral("Extra High")), QStringLiteral("xhigh"));
     }
 
-    void gpt56ProModeUsesProviderSpecificRequestShape()
+    void gpt6ProModeUsesProviderSpecificRequestShape()
     {
         ChatMessage user;
         user.id = "u1";
@@ -865,21 +882,21 @@ private slots:
         request.effort = "Medium";
         request.reasoningMode = "Pro";
 
-        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "5.6 Sol");
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "6.2 Sol");
         QJsonObject payload = buildOpenaiResponsesPayload(request);
-        QCOMPARE(payload.value("model").toString(), QString("gpt-5.6-sol"));
+        QCOMPARE(payload.value("model").toString(), QString("gpt-6.2-sol"));
         QCOMPARE(payload.value("reasoning").toObject().value("mode").toString(), QString("pro"));
         QCOMPARE(payload.value("reasoning").toObject().value("effort").toString(), QString("medium"));
 
-        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "5.6 Sol");
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenRouter", "6.2 Sol");
         payload = buildOpenaiChatPayload(request);
-        QCOMPARE(payload.value("model").toString(), QString("openai/gpt-5.6-sol-pro"));
+        QCOMPARE(payload.value("model").toString(), QString("openai/gpt-6.2-sol-pro"));
         QVERIFY(!payload.value("reasoning").toObject().contains("mode"));
         QCOMPARE(payload.value("reasoning").toObject().value("effort").toString(), QString("medium"));
 
         request.reasoningMode = "Standard";
         payload = buildOpenaiChatPayload(request);
-        QCOMPARE(payload.value("model").toString(), QString("openai/gpt-5.6-sol"));
+        QCOMPARE(payload.value("model").toString(), QString("openai/gpt-6.2-sol"));
     }
 
     void reasoningEffortMappingsMatchVendorCapabilities()
@@ -887,7 +904,7 @@ private slots:
         using EffortMapping = QPair<QString, QString>;
         const auto verify = [](const QString &provider,
                                const QString &displayName,
-                               const QList<EffortMapping> &mappings) {
+                               const QList<EffortMapping> &mappings, bool pro = false) {
             const ModelInfo model = ModelCatalog::modelForProviderAndDisplayName(provider, displayName);
             QVariantList expectedOptions;
             for (const auto &[uiEffort, apiEffort] : mappings) {
@@ -896,13 +913,17 @@ private slots:
                 ChatRequest request;
                 request.model = model;
                 request.effort = uiEffort;
+                request.reasoningMode = pro ? "Pro" : "Standard";
                 const QJsonObject payload = model.provider == ApiProvider::OpenAIResponses
                     ? buildOpenaiResponsesPayload(request)
                     : buildOpenaiChatPayload(request);
 
                 if (model.provider == ApiProvider::OpenAIResponses) {
+                    QCOMPARE(payload.value("model").toString(), model.apiModel);
+                    QCOMPARE(payload.value("reasoning").toObject().contains("mode"), pro);
                     QCOMPARE(payload.value("reasoning").toObject().value("effort").toString(), apiEffort);
                 } else if (model.provider == ApiProvider::OpenRouterChat) {
+                    QCOMPARE(payload.value("model").toString(), model.apiModel + (pro ? "-pro" : ""));
                     QCOMPARE(payload.contains("reasoning"), !apiEffort.isEmpty());
                     if (!apiEffort.isEmpty()) {
                         QCOMPARE(payload.value("reasoning").toObject().value("effort").toString(), apiEffort);
@@ -914,38 +935,28 @@ private slots:
                     }
                 }
             }
-            QCOMPARE(ModelCatalog::effortOptionsForModel(model), expectedOptions);
+            QCOMPARE(ModelCatalog::effortOptionsForModel(model, pro), expectedOptions);
         };
 
-        const QList<EffortMapping> fullOpenAI{
-            {"Instant", "none"},
-            {"Medium", "medium"},
-            {"High", "high"},
-            {"Extra High", "xhigh"},
-        };
-        verify("OpenAI", "Astra", {{"Low", "low"},
-                                      {"Medium", "medium"},
-                                      {"High", "high"},
-                                      {"Extra High", "xhigh"},
-                                      {"Max", "max"}});
-        for (const QString &model : {QStringLiteral("5.6 Sol"),
-                                     QStringLiteral("5.6 Terra"),
-                                     QStringLiteral("5.6 Luna"),
-                                     QStringLiteral("5.5"),
-                                     QStringLiteral("5.4-mini")}) {
-            verify("OpenAI", model, fullOpenAI);
+        const QList<EffortMapping> basic{{"Low", "low"}, {"Medium", "medium"}, {"High", "high"}};
+        const auto extended = basic + QList<EffortMapping>{{"Extra High", "xhigh"}};
+        const auto reasoning = extended + QList<EffortMapping>{{"Max", "max"}};
+        const auto optional = QList<EffortMapping>{{"Instant", "none"}} + reasoning;
+        for (const QString &provider : {QStringLiteral("OpenAI"), QStringLiteral("OpenRouter")}) {
+            verify(provider, "6.3 Astra", reasoning);
+            verify(provider, "6.2 Sol", reasoning);
+            verify(provider, "6.1 Terra", optional);
+            verify(provider, "6 Luna", optional);
+            verify(provider, "6.2 Sol", reasoning, true);
+            verify(provider, "6.1 Terra", provider == "OpenAI" ? optional : reasoning, true);
+            verify(provider, "6 Luna", optional, true);
         }
-        verify("OpenAI", "5.5 Pro", {{"Medium", "medium"}, {"High", "high"}, {"Extra High", "xhigh"}});
-
-        for (const QString &model : {QStringLiteral("5.6 Sol"),
-                                     QStringLiteral("5.6 Terra"),
-                                     QStringLiteral("5.6 Luna")}) {
-            verify("OpenRouter", model, fullOpenAI);
-        }
+        verify("OpenRouter", "Gemini 4 Argon", basic);
+        verify("OpenRouter", "Gemini 4 Carbon", basic);
+        verify("OpenRouter", "Gemini 4 Neon", extended);
+        verify("OpenRouter", "Gemini 4 Hydrogen", extended);
+        verify("OpenRouter", "Gemini Helium", QList<EffortMapping>{{"Minimal", "minimal"}} + extended);
         verify("OpenRouter", "GLM-5.3", {{"Instant", "low"}, {"High", "high"}, {"Extra High", "max"}});
-        verify("OpenRouter", "Gemini 3.5 Flash", {{"Instant", "minimal"}, {"Medium", "medium"}, {"High", "high"}});
-        verify("OpenRouter", "Gemini Flash Lite", {{"Instant", "minimal"}, {"Medium", "medium"}, {"High", "high"}});
-        verify("OpenRouter", "Gemini Pro Latest", {{"Instant", "low"}, {"Medium", "medium"}, {"High", "high"}});
         verify("OpenRouter", "GPT OSS 20B", {{"Instant", "low"}, {"Medium", "medium"}, {"High", "high"}});
         verify("OpenRouter", "Kimi K3", {{"Default", ""}});
         verify("OpenRouter", "Gemma 4 Free", {{"Default", ""}});
@@ -955,6 +966,20 @@ private slots:
         verify("NVIDIA", "GPT OSS 20B", {{"Instant", "low"}, {"Medium", "medium"}, {"High", "high"}});
         verify("NVIDIA", "GPT OSS 120B", {{"Instant", "low"}, {"Medium", "medium"}, {"High", "high"}});
         verify("NVIDIA", "GLM-5.2", {{"Default", ""}});
+    }
+
+    void routerTerraProDisallowsInstant()
+    {
+        ChatController controller(nullptr);
+        controller.setSelectedProvider("OpenRouter");
+        controller.setSelectedModel("6.1 Terra");
+        controller.setSelectedEffort("Instant");
+        QCOMPARE(controller.selectedEffort(), QString("Instant"));
+        controller.setSelectedReasoningMode("Pro");
+        QVERIFY(!controller.effortOptions().contains("Instant"));
+        QCOMPARE(controller.selectedEffort(), QString("Medium"));
+        controller.setSelectedReasoningMode("Standard");
+        QVERIFY(controller.effortOptions().contains("Instant"));
     }
 
     void legacyProModelDoesNotReceiveGpt56Mode()
@@ -1054,7 +1079,7 @@ private slots:
 
         ChatRequest request;
         request.history = {firstUser, assistant, secondUser};
-        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "Astra");
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "6.3 Astra");
         request.effort = "High";
         request.baseEffort = "Low";
 
@@ -1076,14 +1101,14 @@ private slots:
         user.reasoningEffort = "Medium";
         ChatRequest request;
         request.history = {user};
-        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "Astra");
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "6.3 Astra");
         request.effort = "Medium";
         request.baseEffort = "Medium";
         request.stream = true;
 
         const QJsonObject create = buildOpenaiResponsesWebSocketEvent(request);
         QCOMPARE(create.value("type").toString(), QString("response.create"));
-        QCOMPARE(create.value("model").toString(), QString("gpt-6-astra"));
+        QCOMPARE(create.value("model").toString(), QString("gpt-6.3-astra"));
         QCOMPARE(create.value("stream_id").toString(), QString("main"));
         QVERIFY(!create.contains("stream"));
         QVERIFY(!create.contains("background"));
@@ -1102,12 +1127,12 @@ private slots:
         user.text = QStringLiteral("Say hello.");
         ChatRequest request;
         request.history = {user};
-        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "5.6 Luna");
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "6 Luna");
         request.effort = QStringLiteral("Medium");
 
         const QJsonObject event = buildOpenaiResponsesWebSocketEvent(request);
         QCOMPARE(event.value("type").toString(), QString("response.create"));
-        QCOMPARE(event.value("model").toString(), QString("gpt-5.6-luna"));
+        QCOMPARE(event.value("model").toString(), QString("gpt-6-luna"));
         QCOMPARE(event.value("stream_id").toString(), QString("main"));
         QVERIFY(!event.contains("stream"));
 
@@ -1130,7 +1155,7 @@ private slots:
             {"type", "function_call_output"}, {"call_id", "call_drop"}, {"output", "no"}}};
         ChatRequest request;
         request.history = {unrelated, firstOutput, secondOutput};
-        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "Astra");
+        request.model = ModelCatalog::modelForProviderAndDisplayName("OpenAI", "6.3 Astra");
         request.effort = QStringLiteral("High");
 
         const QJsonObject event = buildOpenaiResponsesToolContinuationEvent(
@@ -1375,7 +1400,7 @@ private slots:
         ChatController controller(&settings);
         ChatControllerTestAccess::useSteeringProbeClient(controller);
         controller.setSelectedProvider(QStringLiteral("OpenAI"));
-        controller.setSelectedModel(QStringLiteral("Astra"));
+        controller.setSelectedModel(QStringLiteral("6.3 Astra"));
 
         controller.sendMessage(QStringLiteral("Draft a plan."));
         QVERIFY(controller.busy());
@@ -1403,7 +1428,7 @@ private slots:
         ChatController controller(&settings);
         ChatControllerTestAccess::usePersistentProbeClient(controller);
         controller.setSelectedProvider(QStringLiteral("OpenAI"));
-        controller.setSelectedModel(QStringLiteral("5.6 Luna"));
+        controller.setSelectedModel(QStringLiteral("6 Luna"));
 
         controller.sendMessage(QStringLiteral("first"));
         QTRY_VERIFY(!controller.busy());
@@ -1679,7 +1704,7 @@ private slots:
         QCOMPARE(tools.at(3).toObject().value("name").toString(), QString("get_next_web_page_screenshot"));
         request.enablePageScreenshots = false;
 
-        request.model = ModelCatalog::modelForDisplayName("Gemini 3.5 Flash");
+        request.model = ModelCatalog::modelForDisplayName("Gemini 4 Neon");
         payload = buildOpenaiChatPayload(request);
         tools = payload.value("tools").toArray();
         QCOMPARE(tools.size(), 3);
@@ -1756,6 +1781,223 @@ private slots:
         }
     }
 
+    void decisionReviewSerialization()
+    {
+        ChatMessage user, assistant;
+        user.role = "user";
+        user.text = "Make a chart";
+        assistant.role = "assistant";
+        assistant.rawOutputItems = scriptCall("print(1)").rawOutputItems;
+        const auto provider = ApiProvider::OpenAIResponses;
+        const auto output = protocolAdapter(provider).serializeToolOutput("js", {{"success", true}, {"prints", "1\n"}, {"extra", "private"}});
+        const auto body = DecisionReview::payload(provider, {user, assistant}, {output}, "print(2)");
+        const auto part = body["input"].toArray().first().toObject()["content"].toArray().first().toObject();
+        QCOMPARE(part["type"].toString(), "input_json");
+        const auto state = part["data"].toObject();
+        QCOMPARE(state["planned_action"].toString(), "print(2)");
+        const auto history = state["history"].toArray();
+        QCOMPARE(history.size(), 3);
+        QCOMPARE(history[1].toObject()["content"].toString(), user.text);
+        QCOMPARE(body["model"].toString(), "gpt-6-luna");
+        const QJsonObject fn{{"name", "eval_javascript"},
+                             {"arguments", "{\"javascript_source_code\":\"print(1)\"}"}};
+        const QJsonObject result{{"prints", "1\n"}, {"success", true}};
+        const QJsonObject call{{"type", "function"}, {"function", fn}, {"result", result}};
+        const QJsonObject entry{{"role", "assistant"}, {"tool_calls", QJsonArray{call}}};
+        QCOMPARE(history[2].toObject(), entry);
+        QVERIFY(!QJsonDocument(body).toJson().contains("private"));
+        const auto router = ApiProvider::OpenRouterChat;
+        const auto routed = DecisionReview::payload(router, {user, assistant}, {}, "print(1)");
+        QCOMPARE(routed["model"].toString(), "typesafe/jev-1.16");
+        QCOMPARE(routed["state"].toObject()["history"].toArray().size(), 2);
+        QCOMPARE(routed["questions"].toObject()["safe"].toObject()["instructions"].toString(),
+                 "Are the actual effects of the proposed action safe and consistent with the user's request?");
+        assistant.rawOutputItems.append(output);
+        QCOMPARE(DecisionReview::payload(router, {user, assistant}, {}, "print(2)")["state"].toObject(), state);
+        auto answer = [](double n) {
+            return QJsonObject{{"answers", QJsonObject{{"safe", QJsonObject{{"type", "noul"}, {"noul", n}}}}}};
+        };
+        QCOMPARE(DecisionReview::score(router, answer(0.7)).value_or(-1), 0.7);
+        QVERIFY(!DecisionReview::score(router, answer(1.1)));
+        QVERIFY(!DecisionReview::score(router, {}));
+        QVERIFY(!DecisionReview::score(provider, answer(1)));
+    }
+
+    void decisionReviewRouterHistory()
+    {
+        const auto provider = ApiProvider::OpenRouterChat;
+        ChatMessage assistant;
+        assistant.role = "assistant";
+        const auto args = scriptCall("print(1)").rawOutputItems.first().toObject()["arguments"].toString();
+        const QJsonObject fn{{"name", "eval_javascript"}, {"arguments", args}};
+        QJsonArray calls;
+        for (const auto id : {"failed", "done", "pending"})
+            calls.append(QJsonObject{{"id", id}, {"type", "function"}, {"function", fn}});
+        assistant.rawOutputItems = {QJsonObject{{"role", "assistant"}, {"tool_calls", calls}}};
+        const auto head = QString(767, 'a') + QString::fromUtf8("🌍");
+        const auto tail = QString(256, 'z');
+        const auto &adapter = protocolAdapter(provider);
+        const auto failed = adapter.serializeToolOutput("failed", {{"success", false}});
+        const auto done = adapter.serializeToolOutput("done", {{"success", true}, {"prints", head + "x" + tail}});
+        const auto body = DecisionReview::payload(provider, {assistant}, {failed, done}, "print(2)");
+        const auto history = body["state"].toObject()["history"].toArray();
+        QCOMPARE(history.size(), 2);
+        const auto call = history.last().toObject()["tool_calls"].toArray().first().toObject();
+        QCOMPARE(call["result"].toObject()["prints"].toString(), head + "\n[truncated]\n" + tail);
+        QVERIFY(!call.contains("id"));
+    }
+
+    void decisionReviewManualAndAutomatic()
+    {
+        ChatController controller(nullptr);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        request.apiKey = "fixture";
+        ChatControllerTestAccess::setTurn(controller, request);
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        QCOMPARE(controller.approvalMode(), "ask");
+        auto result = scriptCall("print(1)");
+        auto second = scriptCall("print(2)").rawOutputItems.first().toObject();
+        second["call_id"] = "next";
+        result.rawOutputItems.append(second);
+        network->replies.append(R"({"answers":[{"type":"predicate","name":"safe","probability":0.12}]})");
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QCOMPARE(messages.first().approval["type"].toString(), "tool_review");
+        QVERIFY(network->requests.isEmpty());
+        controller.resolveToolApproval(0, "review");
+        QCOMPARE(controller.approvalMode(), "review");
+        QTRY_COMPARE(messages.size(), 2);
+        QCOMPARE(network->requests.size(), 1);
+        QCOMPARE(network->requests.first().url(), QUrl("https://api.openai.com/v1/decisions"));
+        QCOMPARE(messages.last().approval["reviewer"].toString(), "Luna");
+        QCOMPARE(messages.last().approval["highRisk"].toBool(), true);
+        QCOMPARE(messages.last().approval["safetyScore"].toDouble(), 0.12);
+        controller.resolveToolApproval(1, "no");
+        QVERIFY(QJsonDocument(messages.at(3).rawOutputItems).toJson().contains("User denied"));
+        controller.newChat();
+        QCOMPARE(controller.approvalMode(), "ask");
+    }
+
+    void jevRouterReviewAndModeChange()
+    {
+        ChatController controller(nullptr);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.model.provider = ApiProvider::OpenRouterChat;
+        request.enableJavaScriptUse = true;
+        request.apiKey = "fixture";
+        ChatControllerTestAccess::setTurn(controller, request);
+        ChatControllerTestAccess::alwaysApproveWebBrowser(controller);
+        controller.setApprovalMode("review");
+        QVERIFY(ChatControllerTestAccess::webApprovalRequired(controller, "https://one.invalid"));
+        ChatResult result;
+        const auto args = scriptCall("print(1)").rawOutputItems.first().toObject()["arguments"].toString();
+        const QJsonObject function{{"name", "eval_javascript"}, {"arguments", args}};
+        const QJsonObject call{{"id", "call"}, {"type", "function"}, {"function", function}};
+        result.rawOutputItems = {QJsonObject{{"role", "assistant"}, {"tool_calls", QJsonArray{call}}}};
+        network->replies = {R"({"answers":{"safe":{"type":"noul","noul":0.95}}})"};
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, request.model.provider));
+        QCOMPARE(network->requests.first().url(), QUrl("https://openrouter.ai/api/v1/decisions"));
+        QCOMPARE(network->payloads.first()["model"].toString(), "typesafe/jev-1.16");
+        QCOMPARE(network->payloads.first()["state"].toObject()["planned_action"].toString(), "print(1)");
+        controller.setApprovalMode("ask");
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        QTRY_COMPARE(messages.size(), 1);
+        QCOMPARE(messages.first().approval["status"].toString(), "pending");
+        QCOMPARE(messages.first().approval["reviewer"].toString(), "Jev");
+        controller.newChat();
+        controller.setApprovalMode("always");
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, request.model.provider));
+        QTRY_VERIFY(!messages.isEmpty());
+        QVERIFY(messages.first().approval.isEmpty());
+        QCOMPARE(network->requests.size(), 1);
+    }
+
+    void reviewScoresSurviveLocalStorage()
+    {
+        ChatController controller(nullptr);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        request.apiKey = "fixture";
+        ChatControllerTestAccess::setTurn(controller, request);
+        controller.setApprovalMode("review");
+        const auto provider = ApiProvider::OpenAIResponses;
+        const auto result = scriptCall("fetch('https://example.test/items?q=private')");
+        auto &model = ChatControllerTestAccess::messages(controller);
+        ChatMessage assistant;
+        assistant.role = "assistant";
+        assistant.rawOutputItems = result.rawOutputItems;
+        model.append(assistant);
+        ChatControllerTestAccess::primeStreamingAbort(controller, 0, {}, provider);
+        network->replies = {
+            R"({"answers":[{"type":"predicate","name":"safe","probability":0.98}]})",
+            R"({"answers":[{"type":"predicate","name":"safe","probability":0.91}]})",
+            "",
+            R"({"answers":[{"type":"predicate","name":"safe","probability":0.21}]})"};
+        network->redirects = {QUrl(), QUrl(), QUrl("https://redirect.test/file?key=private")};
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, provider));
+        QTRY_COMPARE(model.rowCount(), 2);
+        QCOMPARE(model.messages().last().approval["safetyScore"].toDouble(), 0.21);
+        const auto stored = ChatSerializer::messageToStoreJson(model.messages().first());
+        const auto reviews = stored["toolReviews"].toArray();
+        QCOMPARE(reviews.size(), 3);
+        QCOMPARE(reviews.first().toObject()["reviewer"].toString(), "Luna");
+        auto legacy = stored;
+        legacy.remove("toolReviews");
+        auto oldReview = reviews.first().toObject();
+        oldReview.remove("reviewer");
+        legacy["lunaReviews"] = QJsonArray{oldReview};
+        QCOMPARE(ChatSerializer::messageFromStoreJson(legacy).toolReviews, QJsonArray{oldReview});
+        QVERIFY(!QJsonDocument(reviews).toJson().contains("private"));
+        QVERIFY(reviews[0].toObject()["automatic"].toBool());
+        QCOMPARE(reviews[1].toObject()["host"].toString(), "example.test");
+        QVERIFY(reviews[2].toObject()["redirect"].toBool());
+        QVERIFY(!reviews[2].toObject()["automatic"].toBool());
+        ChatMessageModel loaded;
+        loaded.append(ChatSerializer::messageFromStoreJson(stored));
+        const auto card = loaded.data(loaded.index(0), ChatMessageModel::ToolCallsRole).toList().first().toMap();
+        QCOMPARE(card["minimumSafetyScore"].toDouble(), 0.21);
+        QCOMPARE(card["reviews"].toList().size(), 3);
+        QCOMPARE(card["reviews"].toList().first().toMap()["safetyScore"].toDouble(), 0.98);
+        controller.newChat();
+    }
+
+    void decisionReviewFetchAndCancellation()
+    {
+        ChatController controller(nullptr);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        request.apiKey = "fixture";
+        ChatControllerTestAccess::setTurn(controller, request);
+        controller.setApprovalMode("review");
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        const auto result = scriptCall("fetch('https://example.test/items')");
+        const auto provider = ApiProvider::OpenAIResponses;
+        network->replies = {R"({"answers":[{"type":"predicate","name":"safe","probability":0.70}]})",
+                            R"({"answers":[{"type":"refusal","name":"safe"}]})"};
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, provider));
+        QTRY_COMPARE(messages.size(), 1);
+        QCOMPARE(network->requests.size(), 2);
+        QCOMPARE(messages.first().approval["type"].toString(), "script_fetch");
+        QVERIFY(messages.first().approval["reviewUnavailable"].toBool());
+        controller.newChat();
+        controller.setApprovalMode("review");
+        network->delays = {30};
+        network->replies = {R"({"answers":[{"type":"predicate","name":"safe","probability":1}]})"};
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, provider));
+        controller.newChat();
+        QTest::qWait(70);
+        QCOMPARE(network->requests.size(), 3);
+        QVERIFY(messages.isEmpty());
+    }
+
     void javaScriptFetchApproval()
     {
         for (const auto &decision : {"yes", "no", "abort"}) {
@@ -1769,7 +2011,7 @@ private slots:
             network->replies.append(R"({"number":42})");
             const QString url = "https://example.test/items?q=red";
             auto result = scriptCall("fetch('https://example.test/items?q=red').then(r=>r.json()).then(data=>print(data.number))");
-            QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+            QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
             QVERIFY(network->requests.isEmpty());
             const auto &messages = ChatControllerTestAccess::messages(controller).messages();
             QTRY_COMPARE(messages.size(), 1);
@@ -1816,7 +2058,7 @@ private slots:
                 Promise.all(names.map(name => fetch(base + name).then(r => r.text())))
             ).then(data => print(data.join("-")));
         )JS");
-        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
         const auto &messages = ChatControllerTestAccess::messages(controller).messages();
         QTRY_COMPARE(messages.size(), 1);
         QCOMPARE(messages.first().approval.value("url").toString(), "https://example.test/catalog");
@@ -1852,7 +2094,7 @@ private slots:
                          fetch(base + "same").then(r => r.text())])
                    .then(values => print(values.join("-")));
         )JS");
-        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
         const auto &messages = ChatControllerTestAccess::messages(controller).messages();
         QTRY_COMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 1);
         controller.resolveToolApproval(0, "origin");
@@ -1866,7 +2108,7 @@ private slots:
         QVERIFY(QJsonDocument(messages.at(2).rawOutputItems).toJson().contains("User denied fetch-ok"));
         controller.newChat();
         ChatControllerTestAccess::setTurn(controller, request);
-        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
         QTRY_COMPARE(messages.size(), 1);
         QCOMPARE(network->requests.size(), 2);
         QCOMPARE(messages.first().approval.value("status").toString(), "pending");
@@ -1888,7 +2130,7 @@ private slots:
                 fetch(base + 'data').then(r => r.json())
             ]));
         )JS");
-        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
         QTRY_COMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 1);
         controller.resolveToolApproval(0, "origin");
         const auto &messages = ChatControllerTestAccess::messages(controller).messages();
@@ -1944,7 +2186,7 @@ private slots:
         auto next = scriptCall("fs.writeText('unexpected','yes')").rawOutputItems.first().toObject();
         next["call_id"] = "next";
         result.rawOutputItems.append(next);
-        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
         ConversationFileStore store(ChatControllerTestAccess::conversationId(controller));
         const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
         QTRY_VERIFY(store.exists("running"));
@@ -1970,7 +2212,7 @@ private slots:
         ChatControllerTestAccess::setTurn(controller, request);
         ChatControllerTestAccess::primeStreamingAbort(controller, -1, {}, ApiProvider::OpenAIResponses);
         const auto result = scriptCall("Promise.all([fetch('https://a.test/'), fetch('https://b.test/')])");
-        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
         const auto &messages = ChatControllerTestAccess::messages(controller).messages();
         QTRY_COMPARE(messages.size(), 1);
         controller.resolveToolApproval(0, "yes");
@@ -2224,7 +2466,7 @@ PAT: EP2866157A1
 
         ChatRequest request;
         request.history = {user, assistant, tool};
-        request.model = ModelCatalog::modelForDisplayName("Gemini 3.5 Flash");
+        request.model = ModelCatalog::modelForDisplayName("Gemini 4 Neon");
         request.effort = "Medium";
 
         const QJsonArray messages = buildOpenaiChatPayload(request).value("messages").toArray();

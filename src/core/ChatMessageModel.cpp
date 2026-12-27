@@ -167,6 +167,21 @@ QVariantList toolCallsForMessage(const QList<ChatMessage> &messages, int row)
             }
         }
     }
+    // Restrict matches to the assistant message that proposed the call.
+    // Providers may reuse call IDs in later turns.
+    for (const auto &value : messages.at(row).toolReviews) {
+        const auto review = value.toObject();
+        const int index = rowForCallId.value(review.value("callId").toString(), -1);
+        const double score = review.value("safetyScore").toDouble(-1);
+        if (index < 0 || score < 0 || score > 1)
+            continue;
+        auto call = rows.at(index).toMap();
+        auto reviews = call.value("reviews").toList();
+        reviews.append(review.toVariantMap());
+        call["reviews"] = reviews;
+        call["minimumSafetyScore"] = qMin(call.value("minimumSafetyScore", 1.0).toDouble(), score);
+        rows[index] = call;
+    }
     return rows;
 }
 
