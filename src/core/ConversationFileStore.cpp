@@ -1,6 +1,7 @@
 #include "ConversationFileStore.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -150,6 +151,23 @@ bool ConversationFileStore::isDirectory(const QString &path) const
     bool mountDirectory = false;
     const QString absolute = resolvePath(path, Access::Read, false, &mountDirectory);
     return mountDirectory || (!absolute.isEmpty() && (absolute == homePath() || QFileInfo(absolute).isDir()));
+}
+
+QVariantMap ConversationFileStore::stat(const QString &path) const
+{
+    bool mountDirectory = false;
+    const QString absolute = resolvePath(path, Access::Read, false, &mountDirectory);
+    if (mountDirectory || (absolute == homePath() && !QFileInfo::exists(absolute)))
+        return {{"directory", true}, {"file", false}, {"size", 0}, {"mtimeMs", 0}, {"birthtimeMs", 0}};
+    if (absolute.isEmpty())
+        return {};
+    const QFileInfo info(absolute);
+    if (!info.exists())
+        return {};
+    const auto birth = info.birthTime();
+    return {{"directory", info.isDir()}, {"file", info.isFile()}, {"size", info.size()},
+            {"mtimeMs", info.lastModified().toMSecsSinceEpoch()},
+            {"birthtimeMs", birth.isValid() ? birth.toMSecsSinceEpoch() : 0}};
 }
 
 bool ConversationFileStore::makeDirectory(const QString &path, bool recursive)

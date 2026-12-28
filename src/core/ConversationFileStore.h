@@ -23,6 +23,7 @@ public:
     QString importDataAttachment(const QString &fileName, const QByteArray &bytes) const;
 
     Q_INVOKABLE bool isDirectory(const QString &path) const;
+    Q_INVOKABLE QVariantMap stat(const QString &path) const;
     Q_INVOKABLE bool makeDirectory(const QString &path, bool recursive);
     Q_INVOKABLE QStringList list(const QString &path = QStringLiteral("/")) const;
     Q_INVOKABLE QVariant readBytes(const QString &path) const;

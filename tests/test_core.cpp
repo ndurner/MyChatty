@@ -2256,6 +2256,9 @@ private slots:
         const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
         const auto result = runScript(id, R"JS(
             print(fs.readdirSync('/').join(), fs.readdirSync('mnt/./').join());
+            if (!fs.statSync('/mnt').isDirectory() ||
+                !fs.readdirSync('/mnt', {withFileTypes:true}).every(e => e.isDirectory()))
+                throw Error('Expected mount directories');
             fs.mkdirSync('/mnt/data/output');
             fs.writeFileSync('/mnt/data/output/file', 'hello');
             fs.writeFileSync('mnt/data-2/copy', fs.readFileSync('/mnt/data/output/file'));
@@ -2339,6 +2342,36 @@ private slots:
         QVERIFY(!run("fetch('file:///etc/hosts')").value("success").toBool());
         QVERIFY(!run("fetch('https://example.test/',{method:'POST'})").value("success").toBool());
         QVERIFY(!run("fetch('https://example.test/').then(r => r.json())").value("success").toBool());
+    }
+
+    void javaScriptStat()
+    {
+        const QString id = newId("stat");
+        ConversationFileStore store(id);
+        const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
+        auto result = runScript(id, R"JS(
+            print(fs.statSync('/').isDirectory(),
+                  fs.statSync('missing', {throwIfNoEntry:false}) === undefined);
+        )JS");
+        QCOMPARE(result.value("prints").toString(), "true true\n");
+        QVERIFY(!QFileInfo::exists(store.rootPath()));
+        QVERIFY(!runScript(id, "fs.statSync('../')").value("success").toBool());
+        QVERIFY(!runScript(id, "fs.promises.stat('missing')").value("success").toBool());
+        result = runScript(id, R"JS(
+            fs.writeFileSync('dir/data', 'hé');
+            const s = fs.statSync('dir/data');
+            print(s.isFile(), s.isDirectory(), s.size, s.mtimeMs > 0,
+                  s.mtime.getTime() === s.mtimeMs, s.birthtime.getTime() === s.birthtimeMs);
+            const e = fs.readdirSync('dir', {withFileTypes:true})[0];
+            print(e.name, e.isFile(), e.isDirectory(), e.isSymbolicLink());
+            fs.stat('dir', (err, info) => print(err === null, info.isDirectory()));
+            fs.stat('missing', {}, err => print(err.code));
+            print('sync');
+            require('node:fs/promises').stat('dir/data').then(info => print(info.size));
+        )JS");
+        QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
+        QCOMPARE(result.value("prints").toString(),
+                 "true false 3 true true true\ndata true false false\nsync\ntrue true\nENOENT\n3\n");
     }
 
     void javaScriptLazyHome()

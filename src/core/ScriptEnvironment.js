@@ -62,12 +62,49 @@
     };
     const bufferModule = Object.freeze({ Buffer });
     global.Buffer = Buffer;
+    function fileType(info) {
+        return {
+            isDirectory: () => info.directory,
+            isFile: () => info.file,
+            isSymbolicLink: () => false
+        };
+    }
+    function statSync(path, options) {
+        const info = store.stat(filename(path));
+        if (info.directory === undefined) {
+            if (options && options.throwIfNoEntry === false) return undefined;
+            const error = new Error("Cannot stat path: " + path);
+            error.code = "ENOENT";
+            error.path = path;
+            throw error;
+        }
+        return Object.assign(fileType(info), {
+            size: info.size,
+            mtimeMs: info.mtimeMs, mtime: new Date(info.mtimeMs),
+            birthtimeMs: info.birthtimeMs, birthtime: new Date(info.birthtimeMs)
+        });
+    }
+    const promises = Object.freeze({
+        stat(path) { return Promise.resolve().then(() => statSync(path)); }
+    });
     const fs = Object.freeze({
+        statSync, promises,
+        stat(path, options, callback) {
+            if (typeof options === "function") callback = options;
+            if (typeof callback !== "function") throw new TypeError("Expected a callback");
+            promises.stat(path).then(info => callback(null, info), error => callback(error));
+        },
         existsSync(path) { return store.exists(filename(path)); },
-        readdirSync(path) {
+        readdirSync(path, options) {
             if (!store.isDirectory(filename(path)))
                 throw new Error("Cannot list directory: " + path);
-            return Array.from(store.list(path));
+            const names = Array.from(store.list(path));
+            if (!options || !options.withFileTypes) return names;
+            return names.map(name => {
+                const info = store.stat(path + "/" + name);
+                if (info.directory === undefined) throw new Error("Cannot stat entry: " + name);
+                return Object.assign(fileType(info), { name });
+            });
         },
         readFileSync(path, name) {
             const data = store.readBytes(filename(path));
@@ -154,6 +191,7 @@
         switch (name) {
         case "node:buffer": case "buffer": return bufferModule;
         case "node:fs": case "fs": return fs;
+        case "node:fs/promises": case "fs/promises": return promises;
         case "node:path": case "path": return path;
         case "node:os": case "os": return os;
         default: throw new Error("Module unavailable: " + name);

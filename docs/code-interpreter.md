@@ -57,6 +57,17 @@ Both bare and `node:` module names work. The runtime exposes only these modules.
   a string. Writes accept strings, ArrayBuffers and typed array views. They
   create missing parent directories. The older `list`, `readText`, `writeText`,
   `exists` and `remove` helpers remain available.
+- `fs.statSync(path)` returns `isFile()`, `isDirectory()`, `size` in bytes,
+  and modification and creation times as Dates (`mtime`, `birthtime`) and
+  milliseconds since the Unix epoch (`mtimeMs`, `birthtimeMs`). Unavailable
+  creation times use the epoch. Virtual directories without backing storage
+  report zero size and epoch timestamps. Missing or blocked paths throw
+  `ENOENT` unless `{throwIfNoEntry:false}` requests `undefined`.
+- `fs.promises.stat(path)` (also available from `node:fs/promises` and
+  `fs/promises`) and `fs.stat(path, (err, stats) => ...)` queue the lookup on
+  the script thread. Use a Promise chain to propagate errors from handlers.
+- `fs.readdirSync(path, {withFileTypes:true})` returns entries with `name`,
+  `isFile()`, `isDirectory()` and `isSymbolicLink()`. Symlinks are excluded.
 - `buffer` provides the global `Buffer`, a Uint8Array with `from`, `alloc`,
   `concat`, `isBuffer`, `subarray`, `slice` and `toString`. It supports UTF-8,
   hex and Base64 conversion through Qt.
