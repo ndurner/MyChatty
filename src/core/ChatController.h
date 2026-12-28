@@ -39,7 +39,6 @@ class ChatController : public QObject {
     Q_PROPERTY(bool supportsMidTurnSteering READ supportsMidTurnSteering NOTIFY selectedModelChanged)
     Q_PROPERTY(QString selectorLabel READ selectorLabel NOTIFY selectorLabelChanged)
     Q_PROPERTY(QString selectedMenuTitle READ selectedMenuTitle NOTIFY selectedModelChanged)
-    Q_PROPERTY(bool anthropicSafeguards READ anthropicSafeguards WRITE setAnthropicSafeguards NOTIFY anthropicSafeguardsChanged)
     Q_PROPERTY(QString approvalMode READ approvalMode WRITE setApprovalMode NOTIFY approvalModeChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString toast READ toast NOTIFY toastChanged)
@@ -68,8 +67,6 @@ public:
     bool supportsMidTurnSteering() const;
     QString selectorLabel() const;
     QString selectedMenuTitle() const;
-    bool anthropicSafeguards() const { return m_anthropicSafeguards; }
-    void setAnthropicSafeguards(bool value);
     bool busy() const;
     QString toast() const;
     int queuedPromptCount() const;
@@ -108,7 +105,6 @@ signals:
     void effortOptionsChanged();
     void selectedReasoningModeChanged();
     void selectorLabelChanged();
-    void anthropicSafeguardsChanged();
     void approvalModeChanged();
     void busyChanged();
     void toastChanged();
@@ -220,7 +216,6 @@ private:
     QSet<QNetworkReply *> m_fetchReplies;
     QSet<QString> m_fetchOrigins;
     bool m_conversationWebBrowserAlwaysApproved = false;
-    bool m_anthropicSafeguards = false;
     QString m_conversationSystemPrompt;
 };
 

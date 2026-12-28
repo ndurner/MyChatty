@@ -144,11 +144,16 @@ QList<ToolCall> AnthropicMessagesProtocolAdapter::extractToolCalls(const ChatRes
         && std::all_of(ids.cbegin(), ids.cend(), [&](const QString &id) { return verdicts.contains(id); });
     for (auto &call : calls) {
         const auto verdict = verdicts.value(call.id).toObject();
-        if (complete && verdict.value("type") == "evaluated" && verdict.value("outcome") == "not_flagged")
+        const bool evaluated = complete && verdict.value("type") == "evaluated";
+        if (evaluated && verdict.value("outcome") == "not_flagged") {
+            call.serverVerdict = ToolCall::Verdict::NotFlagged;
             continue;
+        }
         call.reviewReason = QStringLiteral("No matching safety verdict. Review this action before running it.");
-        if (verdict.value("outcome") == "flagged")
+        if (evaluated && verdict.value("outcome") == "flagged") {
+            call.serverVerdict = ToolCall::Verdict::Flagged;
             call.reviewReason = QStringLiteral("Flagged by server review. ") + verdict.value("explanation").toString();
+        }
     }
     return calls;
 }

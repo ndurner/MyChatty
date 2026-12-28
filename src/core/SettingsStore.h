@@ -42,7 +42,6 @@ public:
     void setAnthropicWorkspaceId(const QString &value);
     bool anthropicBearer() const { return m_anthropicBearer; }
     void setAnthropicBearer(bool value);
-    bool defaultAnthropicSafeguards() const { return m_defaultAnthropicSafeguards; }
     bool anthropicWorkspaceRequired() const;
     int anthropicModelCount() const { return m_anthropicModels.size(); }
     QString discoveryStatus() const { return m_discoveryStatus; }
@@ -108,7 +107,6 @@ private:
     QString m_anthropicKey = QString();
     QString m_anthropicWorkspaceId = QString();
     bool m_anthropicBearer = false;
-    bool m_defaultAnthropicSafeguards = false;
     void clearAnthropicModels();
     void fetchAnthropicPage(const QString &cursor);
     QPointer<QNetworkAccessManager> m_discovery;

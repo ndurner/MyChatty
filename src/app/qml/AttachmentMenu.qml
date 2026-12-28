@@ -181,44 +181,6 @@ Popup {
                 checked: root.store ? root.store.webBrowserEnabled : false
                 onToggled: root.store.webBrowserEnabled = checked
             }
-            Rectangle {
-                visible: root.controller && root.controller.selectedProvider === "Anthropic"
-                width: parent.width
-                height: reviewColumn.implicitHeight + 24
-                color: "#ffffff"
-                radius: 18
-                Column {
-                    id: reviewColumn
-                    x: 14
-                    y: 12
-                    width: parent.width - 28
-                    spacing: 4
-                    Row {
-                        width: parent.width + 14
-                        Text {
-                            width: parent.width - reviewSwitch.width
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "Tool review"
-                            font.pixelSize: 20
-                            font.weight: Font.DemiBold
-                            color: "#111111"
-                        }
-                        Switch {
-                            id: reviewSwitch
-                            Accessible.name: "Server-side tool review for this chat"
-                            checked: root.controller ? root.controller.anthropicSafeguards : false
-                            onToggled: root.controller.anthropicSafeguards = checked
-                        }
-                    }
-                    Text {
-                        width: parent.width
-                        wrapMode: Text.Wrap
-                        font.pixelSize: 14
-                        color: "#595959"
-                        text: "The server reviews tool calls in this chat. You decide on flagged or unreviewed calls."
-                    }
-                }
-            }
         }
     }
 }

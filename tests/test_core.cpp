@@ -285,6 +285,8 @@ private slots:
         // Abort handling persists the repaired transcript; keep test runs from
         // touching the real application data directory.
         QStandardPaths::setTestModeEnabled(true);
+        // Windows QSettings needs an organization for the test registry path.
+        QCoreApplication::setOrganizationName("MyChattyTests");
     }
 
     void anthropicSettingsDiscoveryOnSave()
@@ -353,26 +355,6 @@ private slots:
         QCOMPARE(store.anthropicBaseUrl(), "https://api.anthropic.com/v1");
         QVERIFY(!store.anthropicBearer());
         QCOMPARE(store.requests, 4);
-    }
-
-    void toolReviewIsPerConversation()
-    {
-        ChatController controller(nullptr);
-        QVERIFY(!controller.anthropicSafeguards());
-        Conversation reviewed, ordinary;
-        reviewed.id = "reviewed";
-        reviewed.anthropicSafeguards = true;
-        ordinary.id = "ordinary";
-        ordinary.anthropicSafeguards = false;
-        ChatControllerTestAccess::setConversations(controller, {reviewed, ordinary});
-        controller.loadConversation(reviewed.id);
-        QVERIFY(controller.anthropicSafeguards());
-        controller.loadConversation(ordinary.id);
-        QVERIFY(!controller.anthropicSafeguards());
-        controller.setAnthropicSafeguards(true);
-        QVERIFY(controller.anthropicSafeguards());
-        controller.newChat();
-        QVERIFY(!controller.anthropicSafeguards());
     }
 
     void claudePlatformDisplayName()
@@ -646,6 +628,66 @@ private slots:
         QTRY_VERIFY(ChatControllerTestAccess::pendingCallId(controller).isEmpty());
     }
 
+    void anthropicApprovalModes_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("outcome");
+        QTest::addColumn<QString>("prompt");
+        QTest::newRow("ask") << QString("ask") << QString("not_flagged") << QString("tool_review");
+        QTest::newRow("review") << QString("review") << QString("not_flagged") << QString("script_fetch");
+        QTest::newRow("flagged") << QString("review") << QString("flagged") << QString("tool_review");
+        QTest::newRow("unknown") << QString("review") << QString("unknown") << QString("tool_review");
+        QTest::newRow("always") << QString("always") << QString("not_flagged") << QString("");
+    }
+
+    void anthropicApprovalModes()
+    {
+        QFETCH(QString, mode);
+        QFETCH(QString, outcome);
+        QFETCH(QString, prompt);
+        SettingsStore store;
+        store.setAnthropicBaseUrl("https://gateway.invalid/v1");
+        store.setAnthropicKey("fixture");
+        store.setJavaScriptUseEnabled(true);
+        ChatController controller(&store);
+        controller.setSelectedProvider("Anthropic");
+        controller.setSelectedModel("fixture");
+        controller.setApprovalMode(mode);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        QByteArray response =
+            R"(data: {"type":"message_start","message":{"type":"message"}})" "\n\n"
+            R"json(data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"js","name":"eval_javascript","input":{"javascript_source_code":"SCRIPT"}}})json" "\n\n"
+            R"(data: {"type":"content_block_stop","index":0})" "\n\n"
+            R"(data: {"type":"message_delta","delta":{"stop_reason":"tool_use","safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"js":{"type":"evaluated","outcome":"RESULT"}}}}]}})" "\n\n"
+            R"(data: {"type":"message_stop"})" "\n\n";
+        response.replace("RESULT", outcome.toUtf8());
+        response.replace("SCRIPT", mode == "always" ? "print(12)" : "fetch('https://example.test/items')");
+        network->replies = {response,
+            "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\"}}\n\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+            "data: {\"type\":\"message_stop\"}\n\n"};
+        QSignalSpy approval(&controller, &ChatController::toolApprovalRequested);
+        controller.sendMessage("Run script");
+        QTRY_VERIFY(!controller.busy() || !approval.isEmpty());
+        QCOMPARE(network->requests.size(), prompt.isEmpty() ? 2 : 1);
+        QCOMPARE(network->payloads.first().contains("safeguards"), mode == "review");
+        QCOMPARE(network->requests.first().hasRawHeader("anthropic-beta"), mode == "review");
+        const auto &messages = ChatControllerTestAccess::messages(controller);
+        QCOMPARE(approval.size(), prompt.isEmpty() ? 0 : 1);
+        if (!prompt.isEmpty())
+            QCOMPARE(messages.messages().last().approval["type"].toString(), prompt);
+        const auto call = messages.data(messages.index(1), ChatMessageModel::ToolCallsRole).toList().value(0).toMap();
+        const auto reviews = call.value("reviews").toList();
+        QCOMPARE(reviews.size(), mode == "review" ? 1 : 0);
+        if (mode == "review") {
+            const auto review = reviews.first().toMap();
+            QCOMPARE(review.value("automatic").toBool(), outcome == "not_flagged");
+            QCOMPARE(review.value("outcome").toString(), outcome == "unknown" ? QString("unavailable") : outcome);
+            QVERIFY(!call.contains("minimumSafetyScore"));
+        }
+        controller.abortActiveRequest();
+    }
+
     void anthropicExaApprovalAndContinuation()
     {
         SettingsStore store;
@@ -659,7 +701,7 @@ private slots:
         ChatController controller(&store);
         controller.setSelectedProvider("Anthropic");
         controller.setSelectedModel("fixture");
-        controller.setAnthropicSafeguards(true);
+        controller.setApprovalMode("review");
         auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
         network->replies = {
             "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\"}}\n\n"
@@ -683,7 +725,7 @@ private slots:
         QCOMPARE(network->requests.size(), 1);
         QCOMPARE(network->requests.first().rawHeader("anthropic-workspace-id"), "wrkspc_initial");
         store.setAnthropicWorkspaceId("wrkspc_new");
-        controller.setAnthropicSafeguards(false);
+        controller.setApprovalMode("ask");
         controller.resolveToolApproval(approval.first().first().toInt(), "yes");
         QTRY_VERIFY(!controller.busy());
         QCOMPARE(network->requests.size(), 5);
@@ -693,7 +735,7 @@ private slots:
         QCOMPARE(network->requests.last().rawHeader("anthropic-workspace-id"), "wrkspc_initial");
         QCOMPARE(network->requests.last().rawHeader("Authorization"), "Bearer model-key");
         const auto followUp = network->payloads.last();
-        QVERIFY(followUp.contains("safeguards"));
+        QVERIFY(!followUp.contains("safeguards"));
         QVERIFY(!QJsonDocument(followUp).toJson().contains("search-key"));
         const auto history = followUp.value("messages").toArray();
         QCOMPARE(history.size(), 3);

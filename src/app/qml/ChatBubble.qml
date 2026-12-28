@@ -238,6 +238,10 @@ Item {
                         readonly property var reviews: modelData.reviews || []
                         readonly property string reviewer: reviews.length ? (reviews[0].reviewer || "Luna") : ""
                         readonly property real lowestScore: modelData.minimumSafetyScore ?? 1
+                        readonly property string outcome: reviews.length ? (reviews[0].outcome || "") : ""
+                        function outcomeLabel(value) {
+                            return value === "not_flagged" ? "Not flagged" : value === "flagged" ? "Flagged" : "Unavailable"
+                        }
                         function scoreLabel(score) {
                             return (Math.floor(score * 10000 + 1e-8) / 100) + "%"
                         }
@@ -287,8 +291,10 @@ Item {
                                         id: scoreBadge
                                         visible: toolCard.reviews.length > 0
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: toolCard.reviewer + (toolCard.reviews.length > 1 ? " min " : " ") + toolCard.scoreLabel(toolCard.lowestScore)
-                                        color: toolCard.lowestScore < 0.30 ? "#9b1c1c" : toolCard.lowestScore < 0.70 ? "#805000" : "#126447"
+                                        text: toolCard.outcome ? toolCard.outcomeLabel(toolCard.outcome)
+                                              : toolCard.reviewer + (toolCard.reviews.length > 1 ? " min " : " ") + toolCard.scoreLabel(toolCard.lowestScore)
+                                        color: toolCard.outcome ? (toolCard.outcome === "not_flagged" ? "#126447" : toolCard.outcome === "flagged" ? "#9b1c1c" : "#805000")
+                                               : toolCard.lowestScore < 0.30 ? "#9b1c1c" : toolCard.lowestScore < 0.70 ? "#805000" : "#126447"
                                         font.pixelSize: 13
                                         font.weight: Font.DemiBold
                                     }
@@ -333,7 +339,8 @@ Item {
                                                     readonly property string action: modelData.type === "script_fetch"
                                                         ? (modelData.redirect ? "Redirect · " : "GET · ") + modelData.host
                                                         : "Tool call"
-                                                    text: action + " · " + (modelData.reviewer || "Luna") + " " + toolCard.scoreLabel(modelData.safetyScore)
+                                                    text: action + " · " + (modelData.reviewer || "Luna") + " "
+                                                          + (modelData.outcome ? toolCard.outcomeLabel(modelData.outcome) : toolCard.scoreLabel(modelData.safetyScore))
                                                           + (modelData.automatic ? " · Auto-approved" : " · Manual review")
                                                 }
                                             }

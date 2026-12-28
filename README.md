@@ -210,16 +210,17 @@ search when discovery advertises it. Enable **Use Exa** for search through
 native search. MyChatty sends the search query to Exa, then returns the
 result to the model. The optional Exa key goes only to Exa on this path.
 
-With **Claude Platform** selected, open **+ → Tool review** in the conversation.
-Each chat remembers its own choice. Changes take effect on the next turn.
-New chats start with review off unless you previously enabled the global
-safeguards setting. Enable review on endpoints supporting
+For **Claude Platform**, select **Approve for me** in the tool approvals menu
+to request server review on endpoints supporting
 the [dangerous tool use beta](https://claude.com/docs/third-party/claude-desktop/gateway-auto-mode).
 The server may send tool arguments and conversation context to a reviewer.
 MyChatty waits for the completed response and matches each proposed local
 call by ID. Flagged, missing, ambiguous or unavailable reviews require a
-one-time decision. An unflagged verdict still respects local browser
-approval rules and the tools offered for the turn. Server-executed tools
+one-time decision. Only explicitly unflagged, enabled calls are automatically
+approved. Network requests made by JavaScript still require separate permission.
+**Always ask** uses the normal local prompts and **Approve always** skips them.
+Neither requests server review. New and reopened chats start in **Always ask**.
+Server-executed tools
 are under provider control. If an endpoint rejects the beta, the request
 fails without an automatic retry.
 

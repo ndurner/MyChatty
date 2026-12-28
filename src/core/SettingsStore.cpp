@@ -389,7 +389,6 @@ void SettingsStore::reload()
             m_anthropicBaseUrl = ChatRequest{}.anthropicBaseUrl;
         m_anthropicBearer = settings.value("anthropicBearer", anthropicWorkspaceRequired()).toBool();
     }
-    m_defaultAnthropicSafeguards = settings.value("anthropicSafeguards", false).toBool();
     m_anthropicModels = QJsonDocument::fromJson(settings.value("anthropicModels").toByteArray()).array();
     m_openAIKey = settings.value("openAIKey").toString();
     m_openRouterKey = settings.value("openRouterKey").toString();

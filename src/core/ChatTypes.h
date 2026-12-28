@@ -89,6 +89,8 @@ struct ToolCall {
     QString name;
     QJsonObject arguments;
     QString reviewReason;
+    enum class Verdict { Unavailable, Flagged, NotFlagged };
+    Verdict serverVerdict = Verdict::Unavailable;
 };
 
 } // namespace MyChatty

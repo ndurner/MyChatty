@@ -243,7 +243,6 @@ ChatController::ChatController(SettingsStore *settings, QObject *parent)
 {
     if (m_settings) {
         connect(m_settings, &SettingsStore::anthropicModelsChanged, this, &ChatController::refreshAnthropicOptions);
-        m_anthropicSafeguards = m_settings->defaultAnthropicSafeguards();
     }
     m_streamFlushTimer.setInterval(24);
     connect(&m_streamFlushTimer, &QTimer::timeout, this, &ChatController::flushStreamDeltas);
@@ -397,16 +396,6 @@ QString ChatController::selectedMenuTitle() const
     return m_selectedProviderCategory.isEmpty()
         ? title
         : QStringLiteral("%1 (%2)").arg(title, m_selectedProviderCategory);
-}
-
-void ChatController::setAnthropicSafeguards(bool value)
-{
-    if (m_anthropicSafeguards == value)
-        return;
-    m_anthropicSafeguards = value;
-    emit anthropicSafeguardsChanged();
-    if (!m_currentConversationId.isEmpty() && !m_busy)
-        persistCurrentConversation();
 }
 
 bool ChatController::busy() const
@@ -787,7 +776,7 @@ ChatRequest ChatController::makeRequest() const
         request.anthropicBaseUrl = m_settings->anthropicBaseUrl();
         request.anthropicWorkspaceId = m_settings->anthropicWorkspaceId();
         request.anthropicBearer = m_settings->anthropicBearer();
-        request.anthropicSafeguards = m_anthropicSafeguards;
+        request.anthropicSafeguards = m_approvalMode == "review";
     }
     request.exaApiKey = m_settings ? m_settings->exaKey() : QString();
     request.openRouterPdfEngine = m_settings ? m_settings->openRouterPdfEngine() : QStringLiteral("cloudflare-ai");
@@ -1049,11 +1038,25 @@ bool ChatController::processToolBatch(ToolBatch batch, bool firstApproved)
                     {{"success", false}, {"error", "Tool was not enabled for this request."}}));
                 continue;
             }
-            if (batch.provider == ApiProvider::AnthropicMessages && !m_turnRequest.anthropicSafeguards)
+        }
+        bool serverApproved = false;
+        if (!approved && batch.provider == ApiProvider::AnthropicMessages) {
+            if (!m_turnRequest.anthropicSafeguards) {
                 call.reviewReason.clear();
+            } else if (m_approvalMode == "review" || !call.reviewReason.isEmpty()) {
+                serverApproved = call.serverVerdict == ToolCall::Verdict::NotFlagged;
+                const QString outcome = serverApproved ? "not_flagged"
+                    : call.serverVerdict == ToolCall::Verdict::Flagged ? "flagged" : "unavailable";
+                if (auto *message = assistantMessageAt(batch.assistantRow)) {
+                    message->toolReviews.append(QJsonObject{
+                        {"callId", call.id}, {"type", "tool_review"}, {"reviewer", "Server"},
+                        {"outcome", outcome}, {"automatic", serverApproved}});
+                    m_messages.update(batch.assistantRow, *message);
+                }
+            }
         }
         QString verifiedProvenance;
-        if (!approved && (!call.reviewReason.isEmpty()
+        if (!approved && !serverApproved && (!call.reviewReason.isEmpty()
                           || (m_approvalMode != "always" && (call.name == "eval_javascript"
                               || webApprovalRequired(call, &verifiedProvenance))))) {
             requestToolApproval(std::move(batch), call, verifiedProvenance);
@@ -1416,6 +1419,8 @@ void ChatController::appendToolOutputsAndContinue(const ToolBatch &batch)
     const int assistantRow = m_messages.rowCount() - 1;
 
     auto next = batch.provider == ApiProvider::AnthropicMessages ? m_turnRequest : makeRequest();
+    if (batch.provider == ApiProvider::AnthropicMessages)
+        next.anthropicSafeguards = m_approvalMode == "review";
     next.history = m_messages.messages();
     beginRequest(next, assistantRow, batch.depth + 1);
 }
@@ -1669,7 +1674,6 @@ void ChatController::newChat()
     setApprovalMode("ask");
     m_fetchOrigins.clear();
     m_conversationWebBrowserAlwaysApproved = false;
-    setAnthropicSafeguards(m_settings && m_settings->defaultAnthropicSafeguards());
     m_conversationSystemPrompt.clear();
     m_messages.clear();
     m_pendingAttachments.clear();
@@ -1693,8 +1697,6 @@ void ChatController::loadConversation(const QString &id)
             setApprovalMode("ask");
             m_fetchOrigins.clear();
             m_conversationWebBrowserAlwaysApproved = conversation.webBrowserAlwaysApproved;
-            m_anthropicSafeguards = conversation.anthropicSafeguards.value_or(m_settings && m_settings->defaultAnthropicSafeguards());
-            emit anthropicSafeguardsChanged();
             m_conversationSystemPrompt = conversation.systemPrompt;
             m_selectedModel = conversation.model;
             m_selectedProviderCategory = conversation.providerCategory;
@@ -1877,7 +1879,6 @@ void ChatController::loadDemoConversation()
     setApprovalMode("ask");
     m_fetchOrigins.clear();
     m_conversationWebBrowserAlwaysApproved = false;
-    setAnthropicSafeguards(m_settings && m_settings->defaultAnthropicSafeguards());
     m_conversationSystemPrompt.clear();
 
     ChatMessage user;
@@ -1935,7 +1936,6 @@ void ChatController::persistCurrentConversation()
     conversation.baseEffort = m_conversationBaseEffort;
     conversation.reasoningMode = m_selectedReasoningMode;
     conversation.webBrowserAlwaysApproved = m_conversationWebBrowserAlwaysApproved;
-    conversation.anthropicSafeguards = m_anthropicSafeguards;
     conversation.systemPrompt = m_conversationSystemPrompt;
     conversation.createdAt = QDateTime::currentDateTimeUtc();
     conversation.updatedAt = QDateTime::currentDateTimeUtc();
