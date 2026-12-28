@@ -121,6 +121,60 @@ Popup {
                 checked: root.store ? root.store.javaScriptUseEnabled : false
                 onToggled: root.store.javaScriptUseEnabled = checked
             }
+            Column {
+                width: parent.width
+                spacing: 6
+                visible: (root.store && root.store.javaScriptUseEnabled) || shares.count > 0
+                enabled: root.controller && !root.controller.busy
+                Button {
+                    width: parent.width
+                    text: "Share folder…"
+                    onClicked: {
+                        root.close()
+                        root.chooserRequested("folder")
+                    }
+                }
+                Text {
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    color: "#555555"
+                    font.pixelSize: 14
+                    text: "Scripts can read, change and delete files in shared folders until you leave this chat."
+                }
+                Repeater {
+                    id: shares
+                    model: root.controller ? root.controller.sharedFolders : []
+                    delegate: Row {
+                        required property var modelData
+                        width: parent.width
+                        spacing: 6
+                        Column {
+                            width: parent.width - removeButton.width - parent.spacing
+                            Text {
+                                width: parent.width
+                                text: "/mnt/" + modelData.name
+                                textFormat: Text.PlainText
+                                wrapMode: Text.WrapAnywhere
+                                font.bold: true
+                                color: "#111111"
+                            }
+                            Text {
+                                width: parent.width
+                                text: modelData.path
+                                textFormat: Text.PlainText
+                                wrapMode: Text.WrapAnywhere
+                                color: "#555555"
+                                font.pixelSize: 13
+                            }
+                        }
+                        Button {
+                            id: removeButton
+                            text: "Unshare"
+                            onClicked: root.controller.unshareFolder(modelData.name)
+                        }
+                    }
+                }
+            }
             PluginSwitch {
                 text: "Web Browser"
                 iconName: "plugins"

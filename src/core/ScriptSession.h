@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ConversationFileStore.h"
 #include <QJsonObject>
 #include <QObject>
 #include <QPointer>
@@ -23,7 +24,7 @@ public:
 
     explicit ScriptSession(QString conversationId);
     ~ScriptSession() override;
-    void start(const QString &source);
+    void start(const QString &source, const SharedFolders &folders = {});
     void cancel();
     void resume(int id, QVariantMap response, QString error = {});
     static bool validUrl(const QUrl &url);

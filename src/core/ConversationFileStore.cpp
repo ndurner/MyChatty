@@ -56,7 +56,8 @@ QString ConversationFileStore::safeFileName(const QString &fileName) const
     return name.isEmpty() || name == "." || name == ".." ? QStringLiteral("attachment") : name;
 }
 
-QString ConversationFileStore::resolvePath(const QString &path, Access access, bool createParents) const
+QString ConversationFileStore::resolvePath(const QString &path, Access access, bool createParents,
+                                           bool *mountDirectory) const
 {
     // Resolve only virtual POSIX paths. Never give a host path to the script.
     if (path.isEmpty() || path.contains(QChar::Null) || path.contains('\\') || path.contains(':'))
@@ -79,11 +80,34 @@ QString ConversationFileStore::resolvePath(const QString &path, Access access, b
         return {};
 
     QString current = homePath();
-    if (QFileInfo(filesRoot()).isSymLink() || QFileInfo(rootPath()).isSymLink() || QFileInfo(current).isSymLink())
+    if (!m_sharedFolders.isEmpty() && parts.value(0) == "mnt") {
+        if (parts.size() == 1) {
+            if (mountDirectory)
+                *mountDirectory = true;
+            return {};
+        }
+        const auto folder = m_sharedFolders.constFind(parts.at(1));
+        if (folder == m_sharedFolders.cend()
+            || (access != Access::Read && parts.size() == 2))
+            return {};
+        current = folder.value();
+        const QFileInfo root(current);
+        if (!root.isDir() || root.canonicalFilePath() != current)
+            return {};
+        parts.removeFirst();
+        parts.removeFirst();
+    } else if (QFileInfo(filesRoot()).isSymLink() || QFileInfo(rootPath()).isSymLink()
+               || QFileInfo(current).isSymLink()) {
         return {};
+    }
     for (const auto &part : std::as_const(parts)) {
+#ifdef Q_OS_WIN
+        if (part.endsWith(' ') || part.endsWith('.'))
+            return {};
+#endif
         current = QDir(current).filePath(part);
-        if (QFileInfo(current).isSymLink())
+        const QFileInfo entry(current);
+        if (entry.isSymLink() || entry.isJunction())
             return {};
     }
     if (createParents && !QDir().mkpath(QFileInfo(current).absolutePath()))
@@ -123,15 +147,16 @@ QString ConversationFileStore::importDataAttachment(const QString &fileName, con
 
 bool ConversationFileStore::isDirectory(const QString &path) const
 {
-    const QString absolute = resolvePath(path);
-    return !absolute.isEmpty() && (absolute == homePath() || QFileInfo(absolute).isDir());
+    bool mountDirectory = false;
+    const QString absolute = resolvePath(path, Access::Read, false, &mountDirectory);
+    return mountDirectory || (!absolute.isEmpty() && (absolute == homePath() || QFileInfo(absolute).isDir()));
 }
 
 bool ConversationFileStore::makeDirectory(const QString &path, bool recursive)
 {
     const QString absolute = resolvePath(path, Access::Write);
     if (absolute.isEmpty())
-        return recursive && resolvePath(path) == homePath();
+        return recursive && isDirectory(path);
     if (recursive)
         return QDir().mkpath(absolute);
     const QFileInfo target(absolute);
@@ -142,10 +167,19 @@ bool ConversationFileStore::makeDirectory(const QString &path, bool recursive)
 
 QStringList ConversationFileStore::list(const QString &path) const
 {
-    const QString absolute = resolvePath(path);
+    bool mountDirectory = false;
+    const QString absolute = resolvePath(path, Access::Read, false, &mountDirectory);
+    if (mountDirectory)
+        return m_sharedFolders.keys();
     if (absolute.isEmpty())
         return {};
-    return QDir(absolute).entryList(QDir::NoDotAndDotDot | QDir::AllEntries | QDir::Hidden | QDir::NoSymLinks, QDir::Name);
+    auto entries = QDir(absolute).entryList(QDir::NoDotAndDotDot | QDir::AllEntries | QDir::Hidden
+                                            | QDir::NoSymLinks, QDir::Name);
+    if (absolute == homePath() && !m_sharedFolders.isEmpty() && !entries.contains("mnt")) {
+        entries.append("mnt");
+        entries.sort();
+    }
+    return entries;
 }
 
 QVariant ConversationFileStore::readBytes(const QString &path) const
@@ -180,8 +214,9 @@ bool ConversationFileStore::writeText(const QString &path, const QString &conten
 
 bool ConversationFileStore::exists(const QString &path) const
 {
-    const QString absolute = resolvePath(path);
-    return !absolute.isEmpty() && (absolute == homePath() || QFileInfo::exists(absolute));
+    bool mountDirectory = false;
+    const QString absolute = resolvePath(path, Access::Read, false, &mountDirectory);
+    return mountDirectory || (!absolute.isEmpty() && (absolute == homePath() || QFileInfo::exists(absolute)));
 }
 
 bool ConversationFileStore::remove(const QString &path)

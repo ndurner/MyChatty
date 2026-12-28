@@ -296,9 +296,9 @@ static void appendTool(QJsonObject &body, const QJsonObject &tool)
     body["tools"] = tools;
 }
 
-static QJsonObject evalJavaScriptTool()
+static QJsonObject evalJavaScriptTool(bool hasSharedFolders)
 {
-    return QJsonObject{
+    QJsonObject tool{
         {"type", "function"},
         {"name", "eval_javascript"},
         {"description", "Run ES2016 JavaScript. Use print(...) for output. Each call starts fresh. Files persist per chat. "
@@ -318,6 +318,10 @@ static QJsonObject evalJavaScriptTool()
             {"additionalProperties", false},
         }},
     };
+    if (hasSharedFolders)
+        tool["description"] = tool.value("description").toString()
+            + " Shared folders are available under /mnt.";
+    return tool;
 }
 
 static QJsonObject openWebPageTool()
@@ -406,7 +410,7 @@ QList<QJsonObject> localFunctionTools(const ChatRequest &request)
 {
     QList<QJsonObject> tools;
     if (request.enableJavaScriptUse)
-        tools.append(evalJavaScriptTool());
+        tools.append(evalJavaScriptTool(request.hasSharedFolders));
     if (request.enableWebBrowser)
         tools.append(webBrowserTools(request.enablePageScreenshots && request.model.supportsImages));
     if (request.model.provider == ApiProvider::AnthropicMessages && request.enableWebSearch && request.useExaSearch) {

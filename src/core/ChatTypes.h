@@ -68,6 +68,7 @@ struct ChatRequest {
     bool enableWebSearch = false;
     bool useExaSearch = false;
     bool enableJavaScriptUse = false;
+    bool hasSharedFolders = false;
     bool enableWebBrowser = false;
     bool enablePageScreenshots = false;
     int maxOutputTokens = 0;

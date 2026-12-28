@@ -196,12 +196,23 @@ ApplicationWindow {
         }
     }
 
+    FolderDialog {
+        id: sharedFolderDialog
+        title: "Share folder with Code Interpreter"
+        acceptLabel: "Share"
+        onAccepted: chatController.shareFolder(selectedFolder)
+    }
+
     AttachmentMenu {
         id: attachmentMenu
         parent: Overlay.overlay
         controller: chatController
         store: settingsStore
         onChooserRequested: function(origin) {
+            if (origin === "folder") {
+                sharedFolderDialog.open()
+                return
+            }
             chooserOrigin = origin
             fileDialog.title = origin === "camera" ? "Choose from Camera Roll" :
                                origin === "photos" ? "Choose Photos" : "Choose Files"

@@ -24,6 +24,7 @@
 #include <QUuid>
 #include <QStandardPaths>
 #include <QTest>
+#include <QTemporaryDir>
 #include <QTemporaryFile>
 
 using namespace MyChatty;
@@ -83,7 +84,8 @@ public:
 };
 
 // Only tests wait for asynchronous JavaScript results. No network is used.
-static QJsonObject runScript(const QString &id, const QString &source, const QVariantMap &response = {})
+static QJsonObject runScript(const QString &id, const QString &source, const QVariantMap &response = {},
+                             const SharedFolders &folders = {})
 {
     ScriptSession session(id);
     QSignalSpy completed(&session, &ScriptSession::completed);
@@ -91,7 +93,7 @@ static QJsonObject runScript(const QString &id, const QString &source, const QVa
         for (const auto &request : requests)
             session.resume(request.id, response, response.isEmpty() ? "No fixture" : "");
     });
-    session.start(source);
+    session.start(source, folders);
     if (!completed.wait(5000))
         return {{"error", "Test did not receive a result"}};
     return completed.first().first().toJsonObject();
@@ -1693,6 +1695,11 @@ private slots:
         QCOMPARE(tools.size(), 1);
         QCOMPARE(tools.at(0).toObject().value("name").toString(), QString("eval_javascript"));
 
+        QVERIFY(!tools.first().toObject().value("description").toString().contains("/mnt"));
+        request.hasSharedFolders = true;
+        const auto mountedTools = buildOpenaiResponsesPayload(request).value("tools").toArray();
+        QVERIFY(mountedTools.first().toObject().value("description").toString().contains("/mnt"));
+
         request.enableWebBrowser = true;
         request.enablePageScreenshots = true;
         payload = buildOpenaiResponsesPayload(request);
@@ -2224,6 +2231,61 @@ private slots:
         QTest::qWait(50);
         QCOMPARE(messages.size(), 3);
         QVERIFY(QJsonDocument(messages.last().rawOutputItems).toJson().contains("Aborted by user"));
+    }
+
+    void javaScriptSharedFolders()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QDir dir(temp.path());
+        QVERIFY(dir.mkpath("a/data"));
+        QVERIFY(dir.mkpath("b/data"));
+        ChatController controller(nullptr);
+        const auto first = QUrl::fromLocalFile(dir.filePath("a/data"));
+        controller.shareFolder(first);
+        controller.shareFolder(first);
+        controller.shareFolder(QUrl::fromLocalFile(dir.filePath("b/data")));
+        QCOMPARE(controller.sharedFolders().size(), 2);
+        SharedFolders folders;
+        for (const auto &item : controller.sharedFolders()) {
+            const auto map = item.toMap();
+            folders.insert(map.value("name").toString(), QDir::fromNativeSeparators(map.value("path").toString()));
+        }
+        const auto id = newId("mounts");
+        ConversationFileStore store(id);
+        const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
+        const auto result = runScript(id, R"JS(
+            print(fs.readdirSync('/').join(), fs.readdirSync('mnt/./').join());
+            fs.mkdirSync('/mnt/data/output');
+            fs.writeFileSync('/mnt/data/output/file', 'hello');
+            fs.writeFileSync('mnt/data-2/copy', fs.readFileSync('/mnt/data/output/file'));
+            fs.unlinkSync('/mnt/data/output/file');
+        )JS", {}, folders);
+        QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
+        QCOMPARE(result.value("prints").toString(), "mnt data,data-2\n");
+        QVERIFY(dir.exists("a/data/output"));
+        QVERIFY(!dir.exists("a/data/output/file"));
+        QFile copy(dir.filePath("b/data/copy"));
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), "hello");
+        QVERIFY(!store.exists("/mnt"));
+        store.setSharedFolders(folders);
+        QVERIFY(store.exists("/mnt"));
+        QVERIFY(!store.remove("/mnt/data"));
+        QVERIFY(!store.writeText("/mnt/data/../escape", "bad"));
+        QVERIFY(!store.writeText("/mnt/missing/file", "bad"));
+        QVERIFY(!store.writeText("/mnt/data/../../../escape", "bad"));
+#ifdef Q_OS_UNIX
+        QVERIFY(QFile::link(dir.filePath("b"), dir.filePath("a/data/link")));
+        QVERIFY(!store.exists("/mnt/data/link/data/copy"));
+        QVERIFY(!store.writeText("/mnt/data/link/new", "bad"));
+        QVERIFY(!store.remove("/mnt/data/link/data/copy"));
+#endif
+        controller.unshareFolder("data");
+        QCOMPARE(controller.sharedFolders().size(), 1);
+        controller.newChat();
+        QVERIFY(controller.sharedFolders().isEmpty());
+        QVERIFY(dir.exists("b/data/copy"));
     }
 
     void javaScriptBinaryFiles()

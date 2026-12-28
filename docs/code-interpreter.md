@@ -34,6 +34,19 @@ print(fs.readdirSync("/"));
 
 A later call can use `print(fs.readFileSync("notes.txt", "utf8"))`.
 
+## Shared folders
+
+Enable Code Interpreter in **+**, then choose **Share folder…** once for each
+local folder. The menu shows the host path and its virtual name. For example,
+`C:\temp` appears at `/mnt/temp`. A second folder named `temp` gets `/mnt/temp-2`.
+Use `fs.readdirSync("/mnt")` to discover names. While sharing, the virtual
+`/mnt` hides any existing home entry of that name.
+
+Scripts can read, overwrite and delete original files. Tool output may send
+file contents to the model. Only share folders you trust the model to edit.
+Stop an active turn before changing shares. Use **Unshare** to remove access.
+Leaving the chat, forking or restarting the app clears shares.
+
 ## Supported subset
 
 Both bare and `node:` module names work. The runtime exposes only these modules.
@@ -52,7 +65,8 @@ Both bare and `node:` module names work. The runtime exposes only these modules.
 - `os` provides `homedir()` only.
 
 Native file operations reject paths above the home and symlink components.
-The interpreter runs inside the app process and assumes app-private storage.
+The interpreter runs inside the app process. Avoid sharing folders where
+another process could replace paths during a file operation.
 There is no fixed file-size cap. Files and HTTP bodies are buffered in memory,
 so available memory limits the size of inputs.
 The script has no access to host environment variables, npm or a shell.

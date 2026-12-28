@@ -78,8 +78,8 @@ bool ScriptSession::validUrl(const QUrl &url)
 class ScriptWorker final : public QThread {
     Q_OBJECT
 public:
-    ScriptWorker(QString id, QString code)
-        : conversationId(std::move(id)), source(std::move(code)) {}
+    ScriptWorker(QString id, QString code, const SharedFolders &folders)
+        : conversationId(std::move(id)), source(std::move(code)), sharedFolders(folders) {}
 
     // Called directly from the controller thread. A queued interrupt could
     // never run while evaluate() or a Promise callback is busy.
@@ -112,6 +112,7 @@ private:
 
     const QString conversationId;
     const QString source;
+    const SharedFolders sharedFolders;
     std::mutex mutex;
     std::condition_variable changed;
     QList<Reply> replies;
@@ -145,6 +146,7 @@ private:
 
         ScriptHost host;
         ConversationFileStore fs(conversationId);
+        fs.setSharedFolders(sharedFolders);
         QJSEngine::setObjectOwnership(&host, QJSEngine::CppOwnership);
         QJSEngine::setObjectOwnership(&fs, QJSEngine::CppOwnership);
         auto initialize = engine.evaluate(QString::fromUtf8(bootstrap.readAll()), bootstrap.fileName());
@@ -221,9 +223,9 @@ void ScriptSession::cancel()
         m_worker->cancel();
 }
 
-void ScriptSession::start(const QString &source)
+void ScriptSession::start(const QString &source, const SharedFolders &folders)
 {
-    auto *worker = new ScriptWorker(m_conversationId, source);
+    auto *worker = new ScriptWorker(m_conversationId, source, folders);
     m_worker = worker;
     // The thread cleans itself up after unwinding. Stop never joins it on
     // the GUI thread, even if a native filesystem operation is in progress.

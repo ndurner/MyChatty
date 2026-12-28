@@ -2,17 +2,21 @@
 
 #include "ChatTypes.h"
 
+#include <QMap>
 #include <QObject>
 #include <QStringList>
 #include <QVariant>
 
 namespace MyChatty {
 
+using SharedFolders = QMap<QString, QString>; // mount name -> canonical local directory
+
 class ConversationFileStore : public QObject {
     Q_OBJECT
 public:
     explicit ConversationFileStore(QString conversationId, QObject *parent = nullptr);
 
+    void setSharedFolders(const SharedFolders &folders) { m_sharedFolders = folders; }
     QString rootPath() const;
     QString homePath() const;
     QString importAttachment(const Attachment &attachment) const;
@@ -30,9 +34,11 @@ public:
 
 private:
     enum class Access { Read, Write, Import };
-    QString resolvePath(const QString &path, Access access = Access::Read, bool createParents = false) const;
+    QString resolvePath(const QString &path, Access access = Access::Read, bool createParents = false,
+                        bool *mountDirectory = nullptr) const;
     QString safeFileName(const QString &fileName) const;
 
+    SharedFolders m_sharedFolders;
     QString m_conversationId;
 };
 

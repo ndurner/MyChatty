@@ -23,6 +23,7 @@ class ChatControllerTestAccess;
 class ChatController : public QObject {
     Q_OBJECT
     Q_PROPERTY(QAbstractItemModel *messages READ messages CONSTANT)
+    Q_PROPERTY(QVariantList sharedFolders READ sharedFolders NOTIFY sharedFoldersChanged)
     Q_PROPERTY(QVariantList pendingAttachments READ pendingAttachments NOTIFY pendingAttachmentsChanged)
     Q_PROPERTY(QVariantList recents READ recents NOTIFY recentsChanged)
     Q_PROPERTY(QVariantList providerOptions READ providerOptions CONSTANT)
@@ -49,6 +50,9 @@ public:
     explicit ChatController(SettingsStore *settings, QObject *parent = nullptr);
 
     QAbstractItemModel *messages();
+    QVariantList sharedFolders() const;
+    Q_INVOKABLE void shareFolder(const QUrl &url);
+    Q_INVOKABLE void unshareFolder(const QString &name);
     QVariantList pendingAttachments() const;
     QVariantList recents() const;
     QVariantList providerOptions() const;
@@ -95,6 +99,7 @@ public:
     Q_INVOKABLE void loadDemoConversation();
 
 signals:
+    void sharedFoldersChanged();
     void pendingAttachmentsChanged();
     void recentsChanged();
     void selectedProviderChanged();
@@ -176,6 +181,8 @@ private:
     ChatMessageModel m_messages;
     QList<Attachment> m_pendingAttachments;
     QList<Conversation> m_conversations;
+    void clearSharedFolders();
+    SharedFolders m_sharedFolders;
     QString m_currentConversationId;
     QString m_selectedProvider = "OpenRouter";
     QString m_selectedModel = "Gemma 4 Free";

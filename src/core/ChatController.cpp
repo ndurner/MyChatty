@@ -793,6 +793,7 @@ ChatRequest ChatController::makeRequest() const
     request.openRouterPdfEngine = m_settings ? m_settings->openRouterPdfEngine() : QStringLiteral("cloudflare-ai");
     request.enableWebSearch = !m_settings || m_settings->webSearchEnabled();
     request.useExaSearch = m_settings && m_settings->exaSearchEnabled();
+    request.hasSharedFolders = !m_sharedFolders.isEmpty();
     request.enableJavaScriptUse = m_settings && m_settings->javaScriptUseEnabled();
     request.enableWebBrowser = m_settings && m_settings->webBrowserEnabled();
     request.enablePageScreenshots = m_settings && m_settings->pageScreenshotsEnabled();
@@ -1067,7 +1068,7 @@ bool ChatController::processToolBatch(ToolBatch batch, bool firstApproved)
                 dispatchScriptFetches();
             });
             connect(m_script.get(), &ScriptSession::completed, this, &ChatController::finishScript);
-            m_script->start(call.arguments.value("javascript_source_code").toString());
+            m_script->start(call.arguments.value("javascript_source_code").toString(), m_sharedFolders);
             return true;
         }
         if (batch.provider == ApiProvider::AnthropicMessages && call.name == "web_search_exa") {
@@ -1505,6 +1506,7 @@ void ChatController::forkConversation(int row)
 
     const QString previousConversationId = m_currentConversationId;
     m_currentConversationId = newId("conv");
+    clearSharedFolders();
     setApprovalMode("ask");
     m_fetchOrigins.clear();
     m_conversationWebBrowserAlwaysApproved = false;
@@ -1600,6 +1602,56 @@ void ChatController::importAttachmentsToWorkspace(const QList<Attachment> &attac
     }
 }
 
+QVariantList ChatController::sharedFolders() const
+{
+    QVariantList folders;
+    for (auto it = m_sharedFolders.cbegin(); it != m_sharedFolders.cend(); ++it)
+        folders.append(QVariantMap{{"name", it.key()}, {"path", QDir::toNativeSeparators(it.value())}});
+    return folders;
+}
+
+void ChatController::shareFolder(const QUrl &url)
+{
+    if (busy())
+        return;
+    const QFileInfo dir(url.toLocalFile());
+    const QString path = dir.canonicalFilePath();
+    if (!url.isLocalFile() || path.isEmpty() || !dir.isDir()) {
+        setToast("Choose a local folder.");
+        return;
+    }
+    for (auto it = m_sharedFolders.cbegin(); it != m_sharedFolders.cend(); ++it) {
+        if (QFileInfo(it.value()) == QFileInfo(path)) {
+            setToast("Already shared at /mnt/" + it.key());
+            return;
+        }
+    }
+    QString base = QFileInfo(path).fileName();
+    base.replace('\\', '_').replace(':', '_');
+    if (base.isEmpty())
+        base = "shared";
+    QString name = base;
+    for (int suffix = 2; m_sharedFolders.contains(name); ++suffix)
+        name = base + "-" + QString::number(suffix);
+    m_sharedFolders.insert(name, path);
+    emit sharedFoldersChanged();
+    setToast("Shared at /mnt/" + name);
+}
+
+void ChatController::unshareFolder(const QString &name)
+{
+    if (!busy() && m_sharedFolders.remove(name))
+        emit sharedFoldersChanged();
+}
+
+void ChatController::clearSharedFolders()
+{
+    if (m_sharedFolders.isEmpty())
+        return;
+    m_sharedFolders.clear();
+    emit sharedFoldersChanged();
+}
+
 void ChatController::newChat()
 {
     if (m_client || m_exaSearch || m_script || m_reviewReply) {
@@ -1613,6 +1665,7 @@ void ChatController::newChat()
     setBusy(false);
     m_currentConversationId.clear();
     m_conversationBaseEffort.clear();
+    clearSharedFolders();
     setApprovalMode("ask");
     m_fetchOrigins.clear();
     m_conversationWebBrowserAlwaysApproved = false;
@@ -1636,6 +1689,7 @@ void ChatController::loadConversation(const QString &id)
             m_pendingSteeringPrompts.clear();
             emit queuedPromptsChanged();
             m_currentConversationId = conversation.id;
+            clearSharedFolders();
             setApprovalMode("ask");
             m_fetchOrigins.clear();
             m_conversationWebBrowserAlwaysApproved = conversation.webBrowserAlwaysApproved;
@@ -1819,6 +1873,7 @@ void ChatController::loadDemoConversation()
     setBusy(false);
     m_currentConversationId.clear();
     m_conversationBaseEffort.clear();
+    clearSharedFolders();
     setApprovalMode("ask");
     m_fetchOrigins.clear();
     m_conversationWebBrowserAlwaysApproved = false;
