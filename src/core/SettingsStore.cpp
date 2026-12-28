@@ -301,13 +301,14 @@ void SettingsStore::fetchAnthropicPage(const QString &cursor)
         if (reply->manager() != m_discovery)
             return;
         bool success = false;
-        const auto page = QJsonDocument::fromJson(reply->readAll()).object();
-        if (reply->error() != QNetworkReply::NoError
-            || reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200
-            || !page.value("data").isArray()) {
+        const auto page = reply->isReadable() ? QJsonDocument::fromJson(reply->readAll()).object() : QJsonObject{};
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (!status && reply->error() != QNetworkReply::NoError) {
+            m_discoveryStatus = QStringLiteral("Could not load models. %1").arg(reply->errorString());
+        } else if (reply->error() != QNetworkReply::NoError || status != 200 || !page.value("data").isArray()) {
             m_discoveryStatus = page.value("error").toObject().value("message").toString(
                 QStringLiteral("Could not load models (HTTP %1). Check the connection settings.")
-                    .arg(reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()));
+                    .arg(status));
         } else {
             for (const auto &value : page.value("data").toArray()) {
                 const auto row = value.toObject();
