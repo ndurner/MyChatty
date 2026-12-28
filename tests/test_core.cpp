@@ -503,6 +503,11 @@ private slots:
         QCOMPARE(payload.value("safeguards").toArray().first().toObject().value("type").toString(), "dangerous_tool_use");
         const auto tools = payload.value("tools").toArray();
         QCOMPARE(tools.size(), 5);
+        const auto script = tools.first().toObject();
+        const auto localScript = localFunctionTools(req).first();
+        QCOMPARE(script.value("name").toString(), "mcp__mychatty__eval_javascript");
+        QCOMPARE(script.value("description"), localScript.value("description"));
+        QCOMPARE(script.value("input_schema"), localScript.value("parameters"));
         for (auto tool : tools)
             QVERIFY(tool.toObject().value("input_schema").isObject());
         QCOMPARE(tools.last().toObject().value("name").toString(), "web_search_exa");
@@ -641,7 +646,7 @@ private slots:
         auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
         QByteArray response =
             R"(data: {"type":"message_start","message":{"type":"message"}})" "\n\n"
-            R"json(data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"js","name":"eval_javascript","input":{"javascript_source_code":"SCRIPT"}}})json" "\n\n"
+            R"json(data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"js","name":"mcp__mychatty__eval_javascript","input":{"javascript_source_code":"SCRIPT"}}})json" "\n\n"
             R"(data: {"type":"content_block_stop","index":0})" "\n\n"
             R"(data: {"type":"message_delta","delta":{"stop_reason":"tool_use","safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"js":{"type":"evaluated","outcome":"RESULT"}}}}]}})" "\n\n"
             R"(data: {"type":"message_stop"})" "\n\n";
@@ -659,8 +664,14 @@ private slots:
         controller.sendMessage("Run script");
         QTRY_VERIFY(!controller.busy() || !approval.isEmpty());
         QCOMPARE(network->requests.size(), prompt.isEmpty() ? 3 : 1);
-        if (prompt.isEmpty())
+        const QString wireName = "mcp__mychatty__eval_javascript";
+        QCOMPARE(network->payloads.first()["tools"].toArray().first().toObject()["name"].toString(), wireName);
+        if (prompt.isEmpty()) {
             QCOMPARE(network->requests.at(1).url(), QUrl("https://example.test/items"));
+            const auto history = network->payloads.last()["messages"].toArray();
+            QCOMPARE(history.at(1).toObject()["content"].toArray().first().toObject()["name"].toString(), wireName);
+            QCOMPARE(history.at(2).toObject()["content"].toArray().first().toObject()["tool_use_id"].toString(), "js");
+        }
         QCOMPARE(network->payloads.first().contains("safeguards"), mode == "review");
         QCOMPARE(network->requests.first().hasRawHeader("anthropic-beta"), mode == "review");
         const auto &messages = ChatControllerTestAccess::messages(controller);
@@ -669,6 +680,8 @@ private slots:
             QCOMPARE(messages.messages().last().approval["type"].toString(), prompt);
         const auto call = messages.data(messages.index(1), ChatMessageModel::ToolCallsRole).toList().value(0).toMap();
         const auto reviews = call.value("reviews").toList();
+        QCOMPARE(call.value("name").toString(), "eval_javascript");
+        QCOMPARE(call.value("label").toString(), "Code Interpreter");
         QCOMPARE(reviews.size(), mode == "review" ? 1 : 0);
         if (mode == "review") {
             const auto review = reviews.first().toMap();
@@ -1794,7 +1807,7 @@ private slots:
                 QCOMPARE(tool.value("type").toString(), "function");
             if (chat)
                 tool = tool.value("function").toObject();
-            QCOMPARE(tool.value("name").toString(), "eval_javascript");
+            QCOMPARE(tool.value("name").toString(), anthropic ? "mcp__mychatty__eval_javascript" : "eval_javascript");
             QVERIFY(tool.value("description").toString().contains("process.env.HOME"));
             QVERIFY(tool.value("description").toString().contains("node:fs"));
             const auto schema = tool.value(anthropic ? "input_schema" : "parameters").toObject();
@@ -1822,7 +1835,7 @@ private slots:
             const QString encoded = QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
             if (provider == ApiProvider::AnthropicMessages) {
                 result.rawOutputItems = {QJsonObject{{"type", "tool_use"}, {"id", "js"},
-                                                     {"name", "eval_javascript"}, {"input", args}}};
+                                                     {"name", "mcp__mychatty__eval_javascript"}, {"input", args}}};
                 result.rawResponse = {{"stop_reason", "tool_use"}};
             } else if (provider == ApiProvider::OpenAIResponses) {
                 result.rawOutputItems = {QJsonObject{{"type", "function_call"}, {"call_id", "js"},

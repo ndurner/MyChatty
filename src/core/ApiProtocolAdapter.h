@@ -38,6 +38,8 @@ public:
 
 class AnthropicMessagesProtocolAdapter final : public ApiProtocolAdapter {
 public:
+    static QString localToolName(const QJsonObject &block);
+
     QJsonObject buildPayload(const ChatRequest &request) const override;
     QList<ToolCall> extractToolCalls(const ChatResult &result) const override;
     QJsonObject serializeToolOutput(const QString &callId, const QJsonObject &output) const override;

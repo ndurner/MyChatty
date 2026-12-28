@@ -1,5 +1,6 @@
 #include "ChatMessageModel.h"
 
+#include "ApiProtocolAdapter.h"
 #include "MarkdownRenderer.h"
 
 #include <QJsonDocument>
@@ -110,7 +111,7 @@ QVariantList toolCallsForMessage(const QList<ChatMessage> &messages, int row)
         }
         if (item.value("type") == "function_call" || item.value("type") == "tool_use"
             || item.value("type") == "server_tool_use") {
-            const QString name = item.value("name").toString();
+            const QString name = AnthropicMessagesProtocolAdapter::localToolName(item);
             const QString callId = item.value("call_id").toString(item.value("id").toString());
             QVariantMap row;
             row["name"] = name;

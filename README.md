@@ -213,6 +213,9 @@ result to the model. The optional Exa key goes only to Exa on this path.
 For **Claude Platform**, select **Approve for me** in the tool approvals menu
 to request server review on endpoints supporting
 the [dangerous tool use beta](https://claude.com/docs/third-party/claude-desktop/gateway-auto-mode).
+MyChatty advertises Code Interpreter as `mcp__mychatty__eval_javascript`
+on Claude Platform so AWS can return a safeguard verdict. The script still
+runs locally as `eval_javascript`. No MCP server is required.
 The server may send tool arguments and conversation context to a reviewer.
 MyChatty waits for the completed response and matches each proposed local
 call by ID. Flagged, missing, ambiguous or unavailable reviews require a

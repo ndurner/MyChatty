@@ -10,6 +10,9 @@
 namespace MyChatty {
 namespace {
 
+// Claude Platform on AWS returns safeguard verdicts for the MCP-style name.
+constexpr auto JavaScriptWireName = "mcp__mychatty__eval_javascript";
+
 QJsonObject binaryBlock(const QString &type, const QString &mime, const QByteArray &bytes)
 {
     return {{"type", type}, {"source", QJsonObject{
@@ -76,6 +79,14 @@ QJsonArray historyForMessages(const ChatRequest &request)
 
 } // namespace
 
+QString AnthropicMessagesProtocolAdapter::localToolName(const QJsonObject &block)
+{
+    const auto name = block.value("name").toString();
+    if (block.value("type") == "tool_use" && name == JavaScriptWireName)
+        return QStringLiteral("eval_javascript");
+    return name;
+}
+
 QJsonObject AnthropicMessagesProtocolAdapter::buildPayload(const ChatRequest &request) const
 {
     QJsonObject body{
@@ -91,6 +102,8 @@ QJsonObject AnthropicMessagesProtocolAdapter::buildPayload(const ChatRequest &re
 
     QJsonArray tools;
     for (auto tool : localFunctionTools(request)) {
+        if (tool.value("name") == "eval_javascript")
+            tool["name"] = JavaScriptWireName;
         tool.remove("type");
         tool["input_schema"] = tool.take("parameters");
         tools.append(tool);
@@ -122,7 +135,7 @@ QList<ToolCall> AnthropicMessagesProtocolAdapter::extractToolCalls(const ChatRes
         const auto block = value.toObject();
         if (block.value("type") != "tool_use")
             continue;
-        ToolCall call{block.value("id").toString(), block.value("name").toString(), block.value("input").toObject()};
+        ToolCall call{block.value("id").toString(), localToolName(block), block.value("input").toObject()};
         if (call.id.isEmpty() || ids.contains(call.id) || call.name.isEmpty() || !block.value("input").isObject())
             return {};
         ids.insert(call.id);
