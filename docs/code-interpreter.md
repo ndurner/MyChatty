@@ -91,50 +91,36 @@ print(fs.readFileSync("data.bin").toString("base64"));
 ## Tool approvals
 
 Use the shield next to **+**. The mode resets to **Always ask** when you
-open, start or fork a chat. Switching modes clears current host grants
-and the chat's browser grant. Explicit global Web Browser permissions and
-verified user or search URLs remain independent of JavaScript permissions.
+open, start or fork a chat.
 
-- **Always ask** (?) pauses before each script and unapproved GET.
+- **Always ask** (?) pauses before each script.
 - **Approve for me** (sparkle) uses Luna on OpenAI or Jev on OpenRouter
   through the current account's Decisions API. This incurs separate API usage.
   Reviews include user turns and the proposed action. Each earlier successful
   JavaScript call includes its source and printed output. For outputs over
   1,024 characters, only the first 768 and last 256 characters are sent.
-  GET checks include the resolved URL and current script. Code, URLs and
-  printed output can contain private information. Other providers and failed
-  reviews fall back to asking.
-- **Approve always** (check) runs enabled scripts, downloads and browser
-  opens without these prompts. Provider-mandated reviews still apply.
+  Code and printed output can contain private information. On Claude
+  Platform the server can review tool calls in the response. A missing
+  or flagged script verdict requires manual approval.
+- **Approve always** (check) runs enabled scripts without prompting.
 
 **Yes, and approve for me** accepts the displayed action and enables automatic review
 for subsequent checks. A score of 70% or higher passes automatically. Below
 30%, the prompt shows a red warning. The score estimates whether the action
 is safe and consistent with the request. It does not measure expected damage.
 
-Tool cards show the reviewer and lowest safety score for each call. Expand a card
-to see individual script, GET and redirect scores and whether the reviewer approved
-each action automatically. Scores are saved with the local conversation.
-The review log stores only the host for GETs, without URL paths or queries.
-Calls without a score have no badge. Earlier automatic approvals cannot
-be reconstructed from the saved chat.
+Tool cards show the reviewer and any safety score saved with the conversation.
 
 ## Web retrieval and text search
 
-Call `fetch(url)` with a literal URL or one computed at runtime. MyChatty
-checks each HTTP(S) GET when the script requests it. The Web Browser
-plugin's Always setting is independent.
+Call `fetch(url)` with a literal URL or one computed at runtime. Running a
+script allows all its HTTP(S) GETs and valid redirects, including requests to
+other hosts. The enabled Web Browser also opens URLs without a separate
+decision. This applies in every mode. A script can send data it reads in
+a URL, so consider its network access when granting access to shared files.
 
-- **Yes** allows one GET.
-- **Allow host** allows GETs to the same scheme, host and port until you
-  switch modes or leave the chat. Each redirect target goes through the same checks.
-- **No** rejects the individual Promise. Use `.catch()` to handle a denial.
-
-The controller shows one approval at a time. Approved downloads can run
-concurrently while other requests await review. The script keeps its local
-variables and Promise callbacks throughout. Approval waits have no time
-limit. Each GET has a separate 30-second timeout. Cookies, cached
-authentication and credentials in URLs are disabled.
+Downloads can run concurrently. Each GET has a separate 30-second timeout.
+Cookies, cached authentication and credentials in fetch URLs are disabled.
 
 For example, if the catalog contains an array of IDs, construct the URLs
 in JavaScript and collect results in input order.

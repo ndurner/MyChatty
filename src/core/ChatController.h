@@ -159,16 +159,13 @@ private:
     bool processToolBatch(ToolBatch batch, bool firstApproved = false);
     void reviewApproval(QJsonObject approval, const QString &action, bool mandatory = false);
     void showApproval(QJsonObject approval);
-    void approvePending(bool fetch);
-    void dispatchScriptFetches();
+    void approvePending();
     void startScriptFetch(ScriptSession::Request fetch);
-    void finishScriptFetch(int id, QVariantMap response, const QString &error = {});
     void finishScript(const QJsonObject &output);
     void stopScript();
     void appendToolOutputMessages(const ToolBatch &batch);
     void appendSyntheticCancellation(const QString &callId, ApiProvider provider);
-    bool webApprovalRequired(const ToolCall &call, QString *verifiedProvenance = nullptr) const;
-    void requestToolApproval(ToolBatch batch, const ToolCall &call, const QString &verifiedProvenance);
+    void requestToolApproval(ToolBatch batch, const ToolCall &call);
     void appendToolOutputsAndContinue(const ToolBatch &batch);
 
     friend class ChatControllerTestAccess;
@@ -212,10 +209,7 @@ private:
     ChatRequest m_turnRequest;
     std::unique_ptr<ExaSearch> m_exaSearch;
     std::unique_ptr<ScriptSession> m_script;
-    QList<ScriptSession::Request> m_fetchQueue;
     QSet<QNetworkReply *> m_fetchReplies;
-    QSet<QString> m_fetchOrigins;
-    bool m_conversationWebBrowserAlwaysApproved = false;
     QString m_conversationSystemPrompt;
 };
 

@@ -193,22 +193,6 @@ public:
         return controller.m_pendingToolApproval.batch.completedOutputs;
     }
 
-    static bool webApprovalRequired(const ChatController &controller, const QString &url)
-    {
-        ToolCall call;
-        call.name = QStringLiteral("open_web_page");
-        call.arguments = QJsonObject{
-            {QStringLiteral("url"), url},
-            {QStringLiteral("url_provenance"), QStringLiteral("model_constructed")},
-        };
-        return controller.webApprovalRequired(call);
-    }
-
-    static void alwaysApproveWebBrowser(ChatController &controller)
-    {
-        controller.m_conversationWebBrowserAlwaysApproved = true;
-    }
-
     static void setConversations(ChatController &controller, const QList<Conversation> &conversations)
     {
         controller.m_conversations = conversations;
@@ -634,7 +618,8 @@ private slots:
         QTest::addColumn<QString>("outcome");
         QTest::addColumn<QString>("prompt");
         QTest::newRow("ask") << QString("ask") << QString("not_flagged") << QString("tool_review");
-        QTest::newRow("review") << QString("review") << QString("not_flagged") << QString("script_fetch");
+        QTest::newRow("review") << QString("review") << QString("not_flagged") << QString("");
+        QTest::newRow("empty verdict map") << QString("review") << QString("empty") << QString("tool_review");
         QTest::newRow("flagged") << QString("review") << QString("flagged") << QString("tool_review");
         QTest::newRow("unknown") << QString("review") << QString("unknown") << QString("tool_review");
         QTest::newRow("always") << QString("always") << QString("not_flagged") << QString("");
@@ -660,16 +645,22 @@ private slots:
             R"(data: {"type":"content_block_stop","index":0})" "\n\n"
             R"(data: {"type":"message_delta","delta":{"stop_reason":"tool_use","safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"js":{"type":"evaluated","outcome":"RESULT"}}}}]}})" "\n\n"
             R"(data: {"type":"message_stop"})" "\n\n";
+        if (outcome == "empty")
+            response.replace(R"("js":{"type":"evaluated","outcome":"RESULT"})", "");
         response.replace("RESULT", outcome.toUtf8());
-        response.replace("SCRIPT", mode == "always" ? "print(12)" : "fetch('https://example.test/items')");
+        response.replace("SCRIPT", "fetch('https://example.test/items')");
         network->replies = {response,
             "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\"}}\n\n"
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
             "data: {\"type\":\"message_stop\"}\n\n"};
+        if (prompt.isEmpty())
+            network->replies.insert(1, "ok");
         QSignalSpy approval(&controller, &ChatController::toolApprovalRequested);
         controller.sendMessage("Run script");
         QTRY_VERIFY(!controller.busy() || !approval.isEmpty());
-        QCOMPARE(network->requests.size(), prompt.isEmpty() ? 2 : 1);
+        QCOMPARE(network->requests.size(), prompt.isEmpty() ? 3 : 1);
+        if (prompt.isEmpty())
+            QCOMPARE(network->requests.at(1).url(), QUrl("https://example.test/items"));
         QCOMPARE(network->payloads.first().contains("safeguards"), mode == "review");
         QCOMPARE(network->requests.first().hasRawHeader("anthropic-beta"), mode == "review");
         const auto &messages = ChatControllerTestAccess::messages(controller);
@@ -682,7 +673,9 @@ private slots:
         if (mode == "review") {
             const auto review = reviews.first().toMap();
             QCOMPARE(review.value("automatic").toBool(), outcome == "not_flagged");
-            QCOMPARE(review.value("outcome").toString(), outcome == "unknown" ? QString("unavailable") : outcome);
+            QCOMPARE(review.value("outcome").toString(), (outcome == "unknown" || outcome == "empty") ? QString("unavailable") : outcome);
+            if (outcome == "empty")
+                QVERIFY(messages.messages().last().approval["reason"].toString().contains("no safety verdicts"));
             QVERIFY(!call.contains("minimumSafetyScore"));
         }
         controller.abortActiveRequest();
@@ -1240,6 +1233,9 @@ private slots:
     {
         const auto verify = [](ApiProvider provider, const ChatResult &result) {
             ChatController controller(nullptr);
+            ChatRequest request;
+            request.enableJavaScriptUse = true;
+            ChatControllerTestAccess::setTurn(controller, request);
             QSignalSpy approvalRequested(&controller, &ChatController::toolApprovalRequested);
             QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, provider));
             QCOMPARE(approvalRequested.count(), 1);
@@ -1269,8 +1265,8 @@ private slots:
 
         ChatResult responsesResult;
         responsesResult.rawOutputItems = QJsonArray{
-            QJsonObject{{"type", "function_call"}, {"name", "open_web_page"}, {"call_id", "call_1"}, {"arguments", "{\"url\":\"https://one.invalid\"}"}},
-            QJsonObject{{"type", "function_call"}, {"name", "open_web_page"}, {"call_id", "call_2"}, {"arguments", "{\"url\":\"https://two.invalid\"}"}},
+            QJsonObject{{"type", "function_call"}, {"name", "eval_javascript"}, {"call_id", "call_1"}, {"arguments", "{\"javascript_source_code\":\"print(1)\"}"}},
+            QJsonObject{{"type", "function_call"}, {"name", "eval_javascript"}, {"call_id", "call_2"}, {"arguments", "{\"javascript_source_code\":\"print(1)\"}"}},
         };
         verify(ApiProvider::OpenAIResponses, responsesResult);
 
@@ -1278,8 +1274,8 @@ private slots:
         chatResult.rawOutputItems = QJsonArray{QJsonObject{
             {"role", "assistant"},
             {"tool_calls", QJsonArray{
-                QJsonObject{{"id", "call_1"}, {"type", "function"}, {"function", QJsonObject{{"name", "open_web_page"}, {"arguments", "{\"url\":\"https://one.invalid\"}"}}}},
-                QJsonObject{{"id", "call_2"}, {"type", "function"}, {"function", QJsonObject{{"name", "open_web_page"}, {"arguments", "{\"url\":\"https://two.invalid\"}"}}}},
+                QJsonObject{{"id", "call_1"}, {"type", "function"}, {"function", QJsonObject{{"name", "eval_javascript"}, {"arguments", "{\"javascript_source_code\":\"print(1)\"}"}}}},
+                QJsonObject{{"id", "call_2"}, {"type", "function"}, {"function", QJsonObject{{"name", "eval_javascript"}, {"arguments", "{\"javascript_source_code\":\"print(1)\"}"}}}},
             }},
         }};
         verify(ApiProvider::OpenRouterChat, chatResult);
@@ -1365,10 +1361,13 @@ private slots:
     void abortDuringPendingApprovalCancelsApprovalAndDrainsBatch()
     {
         ChatController controller(nullptr);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        ChatControllerTestAccess::setTurn(controller, request);
         ChatResult result;
         result.rawOutputItems = QJsonArray{
-            QJsonObject{{"type", "function_call"}, {"name", "open_web_page"}, {"call_id", "call_1"}, {"arguments", "{\"url\":\"https://one.invalid\"}"}},
-            QJsonObject{{"type", "function_call"}, {"name", "open_web_page"}, {"call_id", "call_2"}, {"arguments", "{\"url\":\"https://two.invalid\"}"}},
+            QJsonObject{{"type", "function_call"}, {"name", "eval_javascript"}, {"call_id", "call_1"}, {"arguments", "{\"javascript_source_code\":\"print(1)\"}"}},
+            QJsonObject{{"type", "function_call"}, {"name", "eval_javascript"}, {"call_id", "call_2"}, {"arguments", "{\"javascript_source_code\":\"print(1)\"}"}},
         };
         QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
         QCOMPARE(ChatControllerTestAccess::pendingCallId(controller), QString("call_1"));
@@ -1533,36 +1532,46 @@ private slots:
         QCOMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 2);
     }
 
-    void alwaysApprovalAppliesOnlyToCurrentConversation()
+    void webBrowserSkipsUrlApproval()
     {
-        ChatController controller(nullptr);
-        QVERIFY(ChatControllerTestAccess::webApprovalRequired(controller, QStringLiteral("https://one.invalid")));
-
-        ChatControllerTestAccess::alwaysApproveWebBrowser(controller);
-
-        QVERIFY(!ChatControllerTestAccess::webApprovalRequired(controller, QStringLiteral("https://one.invalid/elsewhere")));
-        QVERIFY(!ChatControllerTestAccess::webApprovalRequired(controller, QStringLiteral("https://www.two.invalid")));
-
-        controller.newChat();
-        QVERIFY(ChatControllerTestAccess::webApprovalRequired(controller, QStringLiteral("https://one.invalid")));
-
-        Conversation approvedConversation;
-        approvedConversation.id = QStringLiteral("approved-conversation");
-        approvedConversation.webBrowserAlwaysApproved = true;
-        ChatControllerTestAccess::setConversations(controller, {approvedConversation});
-        controller.loadConversation(approvedConversation.id);
-        QVERIFY(!ChatControllerTestAccess::webApprovalRequired(controller, QStringLiteral("https://three.invalid")));
-    }
-
-    void globalAlwaysApprovalSettingAppliesToEveryConversation()
-    {
-        SettingsStore settings;
-        settings.setWebBrowserAlwaysApproved(true);
-        ChatController controller(&settings);
-        QVERIFY(!ChatControllerTestAccess::webApprovalRequired(controller, QStringLiteral("https://one.invalid")));
-
-        controller.newChat();
-        QVERIFY(!ChatControllerTestAccess::webApprovalRequired(controller, QStringLiteral("https://two.invalid")));
+        for (const auto provider : {ApiProvider::OpenAIResponses, ApiProvider::OpenRouterChat, ApiProvider::AnthropicMessages}) {
+            for (const auto mode : {QString("ask"), QString("review"), QString("always")}) {
+                ChatController controller(nullptr);
+                auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+                ChatControllerTestAccess::useProbeClient(controller);
+                ChatRequest request;
+                request.model.provider = provider;
+                request.enableWebBrowser = true;
+                request.anthropicSafeguards = mode == "review";
+                request.apiKey = "fixture";
+                ChatControllerTestAccess::setTurn(controller, request);
+                controller.setApprovalMode(mode);
+                QSignalSpy approval(&controller, &ChatController::toolApprovalRequested);
+                // Invalid scheme keeps the WebView offline even in GUI builds.
+                const QJsonObject args{{"url", "file:///example"}};
+                const auto json = QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
+                ChatResult result;
+                if (provider == ApiProvider::AnthropicMessages) {
+                    result.rawResponse = {{"stop_reason", "tool_use"}};
+                    result.rawOutputItems = {QJsonObject{{"type", "tool_use"}, {"id", "web"},
+                        {"name", "open_web_page"}, {"input", args}}};
+                } else if (provider == ApiProvider::OpenRouterChat) {
+                    const QJsonObject function{{"name", "open_web_page"}, {"arguments", json}};
+                    const QJsonObject call{{"type", "function"}, {"id", "web"}, {"function", function}};
+                    result.rawOutputItems = {QJsonObject{{"role", "assistant"}, {"tool_calls", QJsonArray{call}}}};
+                } else {
+                    result.rawOutputItems = {QJsonObject{{"type", "function_call"}, {"call_id", "web"},
+                        {"name", "open_web_page"}, {"arguments", json}}};
+                }
+                QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, provider));
+                QVERIFY(approval.isEmpty());
+                QVERIFY(network->requests.isEmpty());
+                const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+                QVERIFY(!messages.isEmpty());
+                const auto output = QJsonDocument(messages.first().rawOutputItems).toJson();
+                QVERIFY(output.contains("http(s)") || output.contains("GUI app"));
+            }
+        }
     }
 
     void responsesApiDefersFailureUntilNetworkReplyFinishes()
@@ -1939,9 +1948,7 @@ private slots:
         request.enableJavaScriptUse = true;
         request.apiKey = "fixture";
         ChatControllerTestAccess::setTurn(controller, request);
-        ChatControllerTestAccess::alwaysApproveWebBrowser(controller);
         controller.setApprovalMode("review");
-        QVERIFY(ChatControllerTestAccess::webApprovalRequired(controller, "https://one.invalid"));
         ChatResult result;
         const auto args = scriptCall("print(1)").rawOutputItems.first().toObject()["arguments"].toString();
         const QJsonObject function{{"name", "eval_javascript"}, {"arguments", args}};
@@ -1985,16 +1992,17 @@ private slots:
         ChatControllerTestAccess::primeStreamingAbort(controller, 0, {}, provider);
         network->replies = {
             R"({"answers":[{"type":"predicate","name":"safe","probability":0.98}]})",
-            R"({"answers":[{"type":"predicate","name":"safe","probability":0.91}]})",
-            "",
-            R"({"answers":[{"type":"predicate","name":"safe","probability":0.21}]})"};
-        network->redirects = {QUrl(), QUrl(), QUrl("https://redirect.test/file?key=private")};
+            "", "done"};
+        network->redirects = {QUrl(), QUrl("https://redirect.test/file?key=private")};
+        QSignalSpy prompts(&controller, &ChatController::toolApprovalRequested);
         QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, provider));
-        QTRY_COMPARE(model.rowCount(), 2);
-        QCOMPARE(model.messages().last().approval["safetyScore"].toDouble(), 0.21);
+        QTRY_COMPARE(model.rowCount(), 3);
+        QVERIFY(prompts.isEmpty());
+        QCOMPARE(network->requests.size(), 3);
+        QCOMPARE(network->requests.last().url().host(), "redirect.test");
         const auto stored = ChatSerializer::messageToStoreJson(model.messages().first());
         const auto reviews = stored["toolReviews"].toArray();
-        QCOMPARE(reviews.size(), 3);
+        QCOMPARE(reviews.size(), 1);
         QCOMPARE(reviews.first().toObject()["reviewer"].toString(), "Luna");
         auto legacy = stored;
         legacy.remove("toolReviews");
@@ -2004,14 +2012,11 @@ private slots:
         QCOMPARE(ChatSerializer::messageFromStoreJson(legacy).toolReviews, QJsonArray{oldReview});
         QVERIFY(!QJsonDocument(reviews).toJson().contains("private"));
         QVERIFY(reviews[0].toObject()["automatic"].toBool());
-        QCOMPARE(reviews[1].toObject()["host"].toString(), "example.test");
-        QVERIFY(reviews[2].toObject()["redirect"].toBool());
-        QVERIFY(!reviews[2].toObject()["automatic"].toBool());
         ChatMessageModel loaded;
         loaded.append(ChatSerializer::messageFromStoreJson(stored));
         const auto card = loaded.data(loaded.index(0), ChatMessageModel::ToolCallsRole).toList().first().toMap();
-        QCOMPARE(card["minimumSafetyScore"].toDouble(), 0.21);
-        QCOMPARE(card["reviews"].toList().size(), 3);
+        QCOMPARE(card["minimumSafetyScore"].toDouble(), 0.98);
+        QCOMPARE(card["reviews"].toList().size(), 1);
         QCOMPARE(card["reviews"].toList().first().toMap()["safetyScore"].toDouble(), 0.98);
         controller.newChat();
     }
@@ -2030,13 +2035,16 @@ private slots:
         const auto result = scriptCall("fetch('https://example.test/items')");
         const auto provider = ApiProvider::OpenAIResponses;
         network->replies = {R"({"answers":[{"type":"predicate","name":"safe","probability":0.70}]})",
-                            R"({"answers":[{"type":"refusal","name":"safe"}]})"};
+                            "ok"};
+        QSignalSpy prompts(&controller, &ChatController::toolApprovalRequested);
         QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, provider));
-        QTRY_COMPARE(messages.size(), 1);
+        QTRY_COMPARE(messages.size(), 2);
         QCOMPARE(network->requests.size(), 2);
-        QCOMPARE(messages.first().approval["type"].toString(), "script_fetch");
-        QVERIFY(messages.first().approval["reviewUnavailable"].toBool());
+        QCOMPARE(network->requests.first().url().path(), "/v1/decisions");
+        QCOMPARE(network->requests.last().url(), QUrl("https://example.test/items"));
+        QVERIFY(prompts.isEmpty());
         controller.newChat();
+        ChatControllerTestAccess::setTurn(controller, request);
         controller.setApprovalMode("review");
         network->delays = {30};
         network->replies = {R"({"answers":[{"type":"predicate","name":"safe","probability":1}]})"};
@@ -2047,48 +2055,31 @@ private slots:
         QVERIFY(messages.isEmpty());
     }
 
-    void javaScriptFetchApproval()
+    void javaScriptFetchAfterManualApproval()
     {
-        for (const auto &decision : {"yes", "no", "abort"}) {
-            ChatController controller(nullptr);
-            auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
-            ChatControllerTestAccess::useProbeClient(controller);
-            ChatControllerTestAccess::alwaysApproveWebBrowser(controller);
-            ChatRequest request;
-            request.enableJavaScriptUse = true;
-            ChatControllerTestAccess::setTurn(controller, request);
-            network->replies.append(R"({"number":42})");
-            const QString url = "https://example.test/items?q=red";
-            auto result = scriptCall("fetch('https://example.test/items?q=red').then(r=>r.json()).then(data=>print(data.number))");
-            QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
-            QVERIFY(network->requests.isEmpty());
-            const auto &messages = ChatControllerTestAccess::messages(controller).messages();
-            QTRY_COMPARE(messages.size(), 1);
-            QCOMPARE(messages.first().approval.value("type").toString(), "script_fetch");
-            QCOMPARE(messages.first().approval.value("url").toString(), url);
-            controller.resolveToolApproval(0, "always");
-            QVERIFY(network->requests.isEmpty());
-            const bool abort = QString(decision) == "abort";
-            controller.resolveToolApproval(0, abort ? "yes" : decision);
-            if (QString(decision) == "no") {
-                QVERIFY(network->requests.isEmpty());
-                continue;
-            }
-            QCOMPARE(network->requests.size(), 1);
-            const auto req = network->requests.first();
-            QCOMPARE(req.url().toString(), url);
-            QCOMPARE(req.attribute(QNetworkRequest::RedirectPolicyAttribute).toInt(), int(QNetworkRequest::ManualRedirectPolicy));
-            QCOMPARE(req.attribute(QNetworkRequest::CookieLoadControlAttribute).toInt(), int(QNetworkRequest::Manual));
-            QVERIFY(!req.hasRawHeader("Authorization"));
-            if (abort) {
-                controller.newChat();
-                QCoreApplication::processEvents();
-                QVERIFY(messages.isEmpty());
-                continue;
-            }
-            QTRY_VERIFY(messages.size() >= 2);
-            QVERIFY(QJsonDocument(messages.at(1).rawOutputItems).toJson().contains("42"));
-        }
+        ChatController controller(nullptr);
+        auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableJavaScriptUse = true;
+        ChatControllerTestAccess::setTurn(controller, request);
+        network->replies.append(R"({"number":42})");
+        auto result = scriptCall("fetch('https://example.test/items?q=red').then(r=>r.json()).then(data=>print(data.number))");
+        QSignalSpy prompts(&controller, &ChatController::toolApprovalRequested);
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        QCOMPARE(prompts.size(), 1);
+        QVERIFY(network->requests.isEmpty());
+        controller.resolveToolApproval(0, "yes");
+        const auto &messages = ChatControllerTestAccess::messages(controller).messages();
+        QTRY_COMPARE(messages.size(), 3);
+        QCOMPARE(prompts.size(), 1);
+        QCOMPARE(network->requests.size(), 1);
+        const auto req = network->requests.first();
+        QCOMPARE(req.url().toString(), "https://example.test/items?q=red");
+        QCOMPARE(req.attribute(QNetworkRequest::RedirectPolicyAttribute).toInt(), int(QNetworkRequest::ManualRedirectPolicy));
+        QCOMPARE(req.attribute(QNetworkRequest::CookieLoadControlAttribute).toInt(), int(QNetworkRequest::Manual));
+        QVERIFY(!req.hasRawHeader("Authorization"));
+        QVERIFY(QJsonDocument(messages.at(1).rawOutputItems).toJson().contains("42"));
     }
 
     void javaScriptFetchConcurrent()
@@ -2109,25 +2100,14 @@ private slots:
         )JS");
         QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
         const auto &messages = ChatControllerTestAccess::messages(controller).messages();
-        QTRY_COMPARE(messages.size(), 1);
-        QCOMPARE(messages.first().approval.value("url").toString(), "https://example.test/catalog");
-        QVERIFY(network->requests.isEmpty());
-        controller.resolveToolApproval(0, "yes");
-        QTRY_COMPARE(messages.size(), 2);
-        QCOMPARE(messages.at(1).approval.value("url").toString(), "https://example.test/slow");
-        controller.resolveToolApproval(1, "yes");
-        QCOMPARE(messages.size(), 3);
-        QCOMPARE(messages.at(2).approval.value("url").toString(), "https://example.test/fast");
-        controller.resolveToolApproval(2, "yes");
-        // Both requests must be in flight before either reply is delivered.
-        QCOMPARE(network->requests.size(), 3);
+        QTRY_COMPARE(network->requests.size(), 3);
         QCOMPARE(network->requests.at(1).url().path(), "/slow");
         QCOMPARE(network->requests.at(2).url().path(), "/fast");
-        QTRY_VERIFY(messages.size() >= 4);
-        QVERIFY(QJsonDocument(messages.at(3).rawOutputItems).toJson().contains("first-second"));
+        QTRY_COMPARE(messages.size(), 2);
+        QVERIFY(QJsonDocument(messages.first().rawOutputItems).toJson().contains("first-second"));
     }
 
-    void javaScriptFetchRedirectAndDenial()
+    void javaScriptFetchRedirect()
     {
         ChatController controller(nullptr);
         auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
@@ -2135,35 +2115,23 @@ private slots:
         ChatRequest request;
         request.enableJavaScriptUse = true;
         ChatControllerTestAccess::setTurn(controller, request);
-        network->replies = {"", "ok"};
+        network->replies = {"", "ok", "redirected"};
         network->redirects = {QUrl("https://example.test:8443/other")};
         auto result = scriptCall(R"JS(
             const base = 'https://example.test/';
-            Promise.all([fetch(base + "redirect").catch(e => e.message),
+            Promise.all([fetch(base + "redirect").then(r => r.text()),
                          fetch(base + "same").then(r => r.text())])
                    .then(values => print(values.join("-")));
         )JS");
         QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
         const auto &messages = ChatControllerTestAccess::messages(controller).messages();
-        QTRY_COMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 1);
-        controller.resolveToolApproval(0, "origin");
-        QCOMPARE(network->requests.size(), 2);
         QTRY_COMPARE(messages.size(), 2);
-        QVERIFY(messages.at(1).approval.value("redirect").toBool());
-        QCOMPARE(messages.at(1).approval.value("url").toString(), "https://example.test:8443/other");
-        controller.resolveToolApproval(1, "no");
-        QTRY_VERIFY(messages.size() >= 3);
-        QCOMPARE(network->requests.size(), 2);
-        QVERIFY(QJsonDocument(messages.at(2).rawOutputItems).toJson().contains("User denied fetch-ok"));
-        controller.newChat();
-        ChatControllerTestAccess::setTurn(controller, request);
-        QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
-        QTRY_COMPARE(messages.size(), 1);
-        QCOMPARE(network->requests.size(), 2);
-        QCOMPARE(messages.first().approval.value("status").toString(), "pending");
+        QCOMPARE(network->requests.size(), 3);
+        QCOMPARE(network->requests.last().url(), QUrl("https://example.test:8443/other"));
+        QVERIFY(QJsonDocument(messages.first().rawOutputItems).toJson().contains("redirected-ok"));
     }
 
-    void javaScriptFetchCancelsSiblingApproval()
+    void javaScriptFetchCancelsSiblingDownload()
     {
         ChatController controller(nullptr);
         auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
@@ -2171,7 +2139,8 @@ private slots:
         ChatRequest request;
         request.enableJavaScriptUse = true;
         ChatControllerTestAccess::setTurn(controller, request);
-        network->replies = {"ok", "invalid JSON"};
+        network->replies = {"ok", "slow", "invalid JSON"};
+        network->delays = {0, 1000, 0};
         const auto result = scriptCall(R"JS(
             const base = 'https://example.test/';
             fetch(base).then(() => Promise.all([
@@ -2180,14 +2149,11 @@ private slots:
             ]));
         )JS");
         QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
-        QTRY_COMPARE(ChatControllerTestAccess::messages(controller).rowCount(), 1);
-        controller.resolveToolApproval(0, "origin");
         const auto &messages = ChatControllerTestAccess::messages(controller).messages();
-        QTRY_VERIFY(messages.size() >= 3);
-        QCOMPARE(network->requests.size(), 2);
+        QTRY_COMPARE(messages.size(), 2);
+        QCOMPARE(network->requests.size(), 3);
         QCOMPARE(network->requests.last().url().path(), "/data");
-        QCOMPARE(messages.at(1).approval.value("status").toString(), "cancelled");
-        QVERIFY(QJsonDocument(messages.at(2).rawOutputItems).toJson().contains("promise rejected"));
+        QVERIFY(QJsonDocument(messages.first().rawOutputItems).toJson().contains("promise rejected"));
     }
 
     void javaScriptLongComputationKeepsEventLoopResponsive()
@@ -2260,18 +2226,16 @@ private slots:
         request.enableJavaScriptUse = true;
         ChatControllerTestAccess::setTurn(controller, request);
         ChatControllerTestAccess::primeStreamingAbort(controller, -1, {}, ApiProvider::OpenAIResponses);
+        network->delays = {1000, 1000};
         const auto result = scriptCall("Promise.all([fetch('https://a.test/'), fetch('https://b.test/')])");
         QVERIFY(ChatControllerTestAccess::startApprovedScript(controller, result));
         const auto &messages = ChatControllerTestAccess::messages(controller).messages();
-        QTRY_COMPARE(messages.size(), 1);
-        controller.resolveToolApproval(0, "yes");
-        QCOMPARE(network->requests.size(), 1);
-        QCOMPARE(messages.size(), 2);
+        QTRY_COMPARE(network->requests.size(), 2);
+        QVERIFY(messages.isEmpty());
         controller.abortActiveRequest();
         QVERIFY(!controller.busy());
-        QCOMPARE(messages.at(1).approval.value("status").toString(), "cancelled");
         QTest::qWait(50);
-        QCOMPARE(messages.size(), 3);
+        QCOMPARE(messages.size(), 1);
         QVERIFY(QJsonDocument(messages.last().rawOutputItems).toJson().contains("Aborted by user"));
     }
 
