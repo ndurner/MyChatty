@@ -3,7 +3,9 @@
 #include "ThreadTools.h"
 #ifdef Q_OS_WIN
 #include "ComTools.h"
-#include <QDir>
+#include <QScopeGuard>
+#include <QtEndian>
+#include <qt_windows.h>
 #endif
 #include <QBuffer>
 #include <QImageReader>
@@ -28,31 +30,89 @@ QJsonObject failure(const QString &message)
     return {{"success", false}, {"error", message}};
 }
 
+#ifdef Q_OS_WIN
+QByteArray renderEmf(const QByteArray &bits)
+{
+    auto emf = SetEnhMetaFileBits(UINT(bits.size()), reinterpret_cast<const BYTE *>(bits.constData()));
+    if (!emf)
+        return {};
+    auto release = qScopeGuard([&] { DeleteEnhMetaFile(emf); });
+    ENHMETAHEADER header{};
+    if (!GetEnhMetaFileHeader(emf, sizeof(header), &header))
+        return {};
+    // The EMF frame is measured in hundredths of a millimeter.
+    const auto frame = header.rclFrame;
+    const double w = double(frame.right) - frame.left, h = double(frame.bottom) - frame.top;
+    if (w <= 0 || h <= 0)
+        return {};
+    const double scale = qMin(144.0 / 2540, 2400.0 / qMax(w, h));
+    const int width = qMax(1, qRound(w * scale)), height = qMax(1, qRound(h * scale));
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    auto dc = CreateCompatibleDC(nullptr);
+    if (!dc)
+        return {};
+    auto deleteDc = qScopeGuard([&] { DeleteDC(dc); });
+    void *pixels = nullptr;
+    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (!bitmap)
+        return {};
+    auto previous = SelectObject(dc, bitmap);
+    auto cleanup = qScopeGuard([&] { SelectObject(dc, previous); DeleteObject(bitmap); });
+    RECT rect{0, 0, width, height};
+    if (!previous || !PatBlt(dc, 0, 0, width, height, WHITENESS) || !PlayEnhMetaFile(dc, emf, &rect))
+        return {};
+    GdiFlush();
+    QImage image(static_cast<uchar *>(pixels), width, height, QImage::Format_RGB32);
+    QBuffer jpeg;
+    jpeg.open(QIODevice::WriteOnly);
+    if (!image.save(&jpeg, "JPEG", 92))
+        return {};
+    return jpeg.data();
+}
+
+#endif
+
 class ScriptHost : public QObject {
     Q_OBJECT
 public:
     std::function<QJsonObject(const QString &, const QJsonObject &)> execute;
-#ifdef Q_OS_WIN
-    std::function<QJsonObject(const QString &, const QJsonObject &)> automate;
-    Q_INVOKABLE QString comRequest(const QString &action, const QString &json) const
-    {
-        const auto result = automate(action, QJsonDocument::fromJson(json.toUtf8()).object());
-        return QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact));
-    }
-
-    Q_INVOKABLE QString tempDirectory() const { return QDir::toNativeSeparators(QDir::tempPath()); }
-#endif
     QJsonArray images;
     qsizetype imageBytes = 0;
 
-    Q_INVOKABLE QString emitImage(const QByteArray &bytes)
+    Q_INVOKABLE QString emitImage(QByteArray bytes)
     {
-        if (images.size() >= 4 || bytes.size() > 8 * 1024 * 1024 - imageBytes)
+        if (images.size() >= 4)
+            return "Image output exceeds 4 images or 8 MiB";
+#ifdef Q_OS_WIN
+        // EMR_HEADER contains the EMF signature at offset 40 and nBytes at 48.
+        const auto *data = bytes.constData();
+        if (bytes.size() >= 44 && qFromLittleEndian<quint32>(data) == EMR_HEADER
+            && qFromLittleEndian<quint32>(data + 40) == ENHMETA_SIGNATURE) {
+            if (bytes.size() > 32 * 1024 * 1024)
+                return "EMF input exceeds 32 MiB";
+            if (bytes.size() < 88 || qFromLittleEndian<quint32>(data + 48) != bytes.size())
+                return "Invalid EMF length";
+            bytes = renderEmf(bytes);
+            if (bytes.isEmpty())
+                return "Cannot render EMF";
+        }
+#endif
+        if (bytes.size() > 8 * 1024 * 1024 - imageBytes)
             return "Image output exceeds 4 images or 8 MiB";
         const auto format = bytes.startsWith("\x89PNG\r\n\x1a\n") ? "png"
             : bytes.startsWith("\xff\xd8\xff") ? "jpeg" : "";
-        if (!*format)
+        if (!*format) {
+#ifdef Q_OS_WIN
+            return "Expected PNG, JPEG or EMF bytes";
+#else
             return "Expected PNG or JPEG bytes";
+#endif
+        }
         QBuffer buffer;
         buffer.setData(bytes);
         buffer.open(QIODevice::ReadOnly);
@@ -195,6 +255,9 @@ private:
 
     void run() override
     {
+#ifdef Q_OS_WIN
+        ComApartment apartment;
+#endif
         QJSEngine engine;
         {
             std::lock_guard lock(mutex);
@@ -204,13 +267,19 @@ private:
             }
             active = &engine;
         }
+#ifdef Q_OS_WIN
+        ComTools automation(engine, apartment);
+        QJSEngine::setObjectOwnership(&automation, QJSEngine::CppOwnership);
+        const auto output = evaluate(engine, engine.newQObject(&automation));
+#else
         const auto output = evaluate(engine);
+#endif
         std::lock_guard lock(mutex);
         active = nullptr;
         emit completed(cancelled ? failure("JavaScript cancelled") : output);
     }
 
-    QJsonObject evaluate(QJSEngine &engine)
+    QJsonObject evaluate(QJSEngine &engine, const QJSValue &automation = {})
     {
         if (source.trimmed().isEmpty())
             return failure("javascript_source_code is required");
@@ -220,19 +289,7 @@ private:
 
         ConversationFileStore fs(conversationId);
         fs.setSharedFolders(sharedFolders);
-#ifdef Q_OS_WIN
-        std::unique_ptr<ComTools> com;
-#endif
         ScriptHost host;
-#ifdef Q_OS_WIN
-        host.automate = [&](const QString &name, const QJsonObject &args) {
-            if (engine.isInterrupted())
-                return failure("JavaScript cancelled");
-            if (!com)
-                com = std::make_unique<ComTools>(fs);
-            return com->execute(name, args);
-        };
-#endif
         if (!threads.isEmpty()) {
             host.execute = [this](const QString &name, const QJsonObject &args) {
                 const auto id = args.value("threadId").toString();
@@ -256,7 +313,7 @@ private:
         auto initialize = engine.evaluate(QString::fromUtf8(bootstrap.readAll()), bootstrap.fileName());
         if (!initialize.isCallable())
             return failure(initialize.toString());
-        auto observe = initialize.call({engine.globalObject(), engine.newQObject(&host), engine.newQObject(&fs)});
+        auto observe = initialize.call({engine.globalObject(), engine.newQObject(&host), engine.newQObject(&fs), automation});
         if (!observe.isCallable())
             return failure(observe.toString());
 

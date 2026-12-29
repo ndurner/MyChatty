@@ -117,8 +117,17 @@ QJsonObject AnthropicMessagesProtocolAdapter::buildPayload(const ChatRequest &re
     if (!tools.isEmpty())
         body["tools"] = tools;
     if (request.anthropicSafeguards) {
-        const QJsonObject context{{"permission_mode", "auto"}, {"platform", QSysInfo::kernelType()},
-                                  {"trusted_directories", QJsonArray{}}};
+        // The gateway requires "windows" for drive paths. Qt's kernel names
+        // on Windows and macOS are "winnt" and "darwin".
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+        const QString platform = QSysInfo::productType();
+#else
+        const QString platform = QSysInfo::kernelType();
+#endif
+        QJsonObject context{{"permission_mode", "auto"}, {"platform", platform},
+                            {"trusted_directories", QJsonArray::fromStringList(request.trustedDirectories)}};
+        if (request.trustedDirectories.contains("/workspace"))
+            context["live_cwd"] = "/workspace";
         body["safeguards"] = QJsonArray{QJsonObject{
             {"type", "dangerous_tool_use"}, {"classifier_context", context}
         }};

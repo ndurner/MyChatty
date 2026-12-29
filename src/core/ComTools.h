@@ -1,20 +1,36 @@
 #pragma once
 
-#include <QJsonObject>
-#include <memory>
+#include <QJSEngine>
+#include <QVariant>
 
 namespace MyChatty {
-class ConversationFileStore;
 
-// Owned, used and destroyed by one script worker on its STA thread.
-class ComTools {
+// The worker's lazy STA must outlive the engine and all its opaque values.
+class ComApartment final {
 public:
-    explicit ComTools(ConversationFileStore &files);
-    ~ComTools();
-    QJsonObject execute(const QString &name, const QJsonObject &args);
+    ComApartment() = default;
+    Q_DISABLE_COPY_MOVE(ComApartment)
+    ~ComApartment();
+    void ensureInitialized();
+private:
+    bool initialized = false;
+};
+
+class ComTools final : public QObject {
+    Q_OBJECT
+public:
+    ComTools(QJSEngine &js, ComApartment &sta) : engine(js), apartment(sta) {}
+
+    Q_INVOKABLE QVariant missing() const;
+    Q_INVOKABLE QVariant listServers(const QString &filter);
+    Q_INVOKABLE QVariant open(const QString &progId, bool active);
+    Q_INVOKABLE QVariant inspect(const QVariant &ref, const QString &filter);
+    Q_INVOKABLE QVariant execute(const QVariant &ref, const QVariantList &steps);
+    Q_INVOKABLE QVariant release(const QVariant &ref);
 
 private:
-    struct State;
-    std::unique_ptr<State> state;
+    template<typename Operation> QVariant run(Operation operation);
+    QJSEngine &engine;
+    ComApartment &apartment;
 };
-}
+} // namespace MyChatty

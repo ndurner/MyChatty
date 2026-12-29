@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.25)
+project(com_variant_probe LANGUAGES CXX)
+if(NOT WIN32)
+    message(FATAL_ERROR "The COM probe requires Windows")
+endif()
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Qml)
+set(CMAKE_AUTOMOC ON)
+add_executable(com_variant_probe main.cpp)
+target_compile_features(com_variant_probe PRIVATE cxx_std_20)
+target_link_libraries(com_variant_probe PRIVATE Qt6::Core Qt6::Qml ole32 oleaut32 uuid)
+

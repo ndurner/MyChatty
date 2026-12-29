@@ -15,6 +15,8 @@
 #include "WebPageText.h"
 #include "ThreadTools.h"
 
+#include <QBuffer>
+#include <QImage>
 #include <QJsonDocument>
 #include <QDir>
 #include <QElapsedTimer>
@@ -27,6 +29,9 @@
 #include <QTest>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 using namespace MyChatty;
 
@@ -95,7 +100,9 @@ static QJsonObject runScript(const QString &id, const QString &source, const QVa
             session.resume(request.id, response, response.isEmpty() ? "No fixture" : "");
     });
     session.start(source, folders);
-    if (!completed.wait(qEnvironmentVariableIsSet("MYCHATTY_WORD_SMOKE") ? 60000 : 5000))
+    const bool officeSmoke = qEnvironmentVariableIsSet("MYCHATTY_WORD_SMOKE")
+        || qEnvironmentVariableIsSet("MYCHATTY_EXCEL_SMOKE");
+    if (!completed.wait(officeSmoke ? 60000 : 5000))
         return {{"error", "Test did not receive a result"}};
     return completed.first().first().toJsonObject();
 }
@@ -177,6 +184,11 @@ public:
     static QString conversationId(const ChatController &controller)
     {
         return controller.m_currentConversationId;
+    }
+
+    static ChatRequest request(const ChatController &controller)
+    {
+        return controller.makeRequest();
     }
 
     static QString pendingCallId(const ChatController &controller)
@@ -850,6 +862,9 @@ private slots:
         controller.setSelectedProvider("Anthropic");
         controller.setSelectedModel("fixture");
         controller.setApprovalMode(mode);
+        QTemporaryDir shared;
+        QVERIFY(shared.isValid());
+        controller.shareFolder(QUrl::fromLocalFile(shared.path()));
         auto *network = ChatControllerTestAccess::useFixtureNetwork(controller);
         QByteArray response =
             R"(data: {"type":"message_start","message":{"type":"message"}})" "\n\n"
@@ -860,6 +875,8 @@ private slots:
         if (outcome == "empty")
             response.replace(R"("js":{"type":"evaluated","outcome":"RESULT"})", "");
         response.replace("RESULT", outcome.toUtf8());
+        if (outcome == "flagged")
+            response.replace(R"("outcome":"flagged")", R"("outcome":"flagged","explanation":"Outside trusted directories")");
         response.replace("SCRIPT", "fetch('https://example.test/items')");
         network->replies = {response,
             "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\"}}\n\n"
@@ -880,11 +897,33 @@ private slots:
             QCOMPARE(history.at(2).toObject()["content"].toArray().first().toObject()["tool_use_id"].toString(), "js");
         }
         QCOMPARE(network->payloads.first().contains("safeguards"), mode == "review");
+        const auto home = ConversationFileStore(ChatControllerTestAccess::conversationId(controller)).homePath();
+        const auto folder = QFileInfo(shared.path()).canonicalFilePath();
+        const auto context = [](const QJsonObject &payload) {
+            return payload["safeguards"].toArray().at(0).toObject()["classifier_context"].toObject();
+        };
+        if (mode == "review") {
+            const QJsonArray expected{"/workspace", QDir::toNativeSeparators(home),
+                                      "/mnt/" + QFileInfo(folder).fileName(), QDir::toNativeSeparators(folder)};
+            const auto first = context(network->payloads.first());
+            QCOMPARE(first["trusted_directories"].toArray(), expected);
+            QCOMPARE(first["live_cwd"].toString(), QString("/workspace"));
+#ifdef Q_OS_WIN
+            QCOMPARE(first["platform"].toString(), QString("windows"));
+#endif
+            if (prompt.isEmpty())
+                QCOMPARE(context(network->payloads.last()), first);
+        }
         QCOMPARE(network->requests.first().hasRawHeader("anthropic-beta"), mode == "review");
         const auto &messages = ChatControllerTestAccess::messages(controller);
         QCOMPARE(approval.size(), prompt.isEmpty() ? 0 : 1);
         if (!prompt.isEmpty())
             QCOMPARE(messages.messages().last().approval["type"].toString(), prompt);
+        if (mode == "ask")
+            QVERIFY(messages.messages().last().approval["reason"].toString().isEmpty());
+        if (outcome == "flagged")
+            QCOMPARE(messages.messages().last().approval["reason"].toString(),
+                     QString("Flagged by server review. Outside trusted directories"));
         const auto call = messages.data(messages.index(1), ChatMessageModel::ToolCallsRole).toList().value(0).toMap();
         const auto reviews = call.value("reviews").toList();
         QCOMPARE(call.value("name").toString(), "eval_javascript");
@@ -899,6 +938,14 @@ private slots:
             QVERIFY(!call.contains("minimumSafetyScore"));
         }
         controller.abortActiveRequest();
+        if (mode == "review" && outcome == "flagged") {
+            controller.unshareFolder(QFileInfo(folder).fileName());
+            const QStringList privateOnly{"/workspace", QDir::toNativeSeparators(home)};
+            QCOMPARE(ChatControllerTestAccess::request(controller).trustedDirectories, privateOnly);
+            controller.shareFolder(QUrl::fromLocalFile(folder));
+            controller.newChat();
+            QVERIFY(ChatControllerTestAccess::request(controller).trustedDirectories.isEmpty());
+        }
     }
 
     void anthropicExaApprovalAndContinuation()
@@ -2017,6 +2064,33 @@ private slots:
             QCOMPARE(tool.value("name").toString(), anthropic ? "mcp__mychatty__eval_javascript" : "eval_javascript");
             QVERIFY(tool.value("description").toString().contains("process.env.HOME"));
             QVERIFY(tool.value("description").toString().contains("node:fs"));
+            const auto description = tool.value("description").toString();
+            QVERIFY(description.contains("ALL_PATHS"));
+            QVERIFY(description.contains("emitImage"));
+            auto textOnly = request;
+            textOnly.model.supportsImages = false;
+            const auto textTools = QJsonDocument(adapter.buildPayload(textOnly)["tools"].toArray()).toJson();
+            QVERIFY(!textTools.contains("emitImage"));
+            QVERIFY(!textTools.contains("EnhMetaFileBits"));
+#ifdef Q_OS_WIN
+            QVERIFY(description.contains("EnhMetaFileBits"));
+            QVERIFY(description.contains("EMF bytes"));
+            QVERIFY(!description.contains("renderEmf"));
+            QVERIFY(textTools.contains("com.release(ref)"));
+            QVERIFY(description.contains("COM requires native Windows paths"));
+            QVERIFY(description.contains("com.execute"));
+            QVERIFY(description.contains("{get:'Item',args:[1]}"));
+            QVERIFY(description.contains("com.inspect("));
+            QVERIFY(description.contains("com.listServers"));
+            QVERIFY(description.contains("com.execute(xl,[{get:'Workbooks'},{call:'Open',args:[file]}])"));
+            QVERIFY(description.contains("Set properties with {set:"));
+            QVERIFY(description.contains("close files you opened"));
+            QVERIFY(description.contains("com.execute(xl,[{call:'Quit'}])"));
+            QVERIFY(!description.contains(".call("));
+#else
+            QVERIFY(!description.contains("COM"));
+            QVERIFY(!description.contains("EMF"));
+#endif
             const auto schema = tool.value(anthropic ? "input_schema" : "parameters").toObject();
             QCOMPARE(schema.value("required").toArray(), QJsonArray{"javascript_source_code"});
             QCOMPARE(schema.value("properties").toObject().size(), 1);
@@ -2378,12 +2452,18 @@ private slots:
 
     void javaScriptImageOutput()
     {
-        const auto output = runScript(newId("images"), R"JS(
+        QImage image(8, 8, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        QBuffer jpeg;
+        QVERIFY(jpeg.open(QIODevice::WriteOnly));
+        QVERIFY(image.save(&jpeg, "JPEG"));
+        const auto encoded = jpeg.data().toBase64();
+        const auto output = runScript(newId("images"), QStringLiteral(R"JS(
             const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
             print("pages");
+            emitImage(Buffer.from("%1", "base64"));
             emitImage(png);
-            emitImage(png);
-        )JS");
+        )JS").arg(QString::fromLatin1(encoded)));
         QVERIFY2(output["success"].toBool(), qPrintable(output["error"].toString()));
         QCOMPARE(output["images"].toArray().size(), 2);
         for (auto provider : {ApiProvider::OpenAIResponses, ApiProvider::OpenRouterChat, ApiProvider::AnthropicMessages}) {
@@ -2393,6 +2473,9 @@ private slots:
             QCOMPARE(parts.size(), 3);
             QVERIFY(parts.first().toObject()["text"].toString().contains("pages"));
             QVERIFY(!parts.first().toObject()["text"].toString().contains("iVBOR"));
+            const auto jpegPart = QJsonDocument(parts.at(1).toObject()).toJson();
+            QVERIFY(jpegPart.contains("image/jpeg"));
+            QVERIFY(jpegPart.contains(encoded));
             QVERIFY(QJsonDocument(parts.last().toObject()).toJson().contains("iVBOR"));
             if (provider == ApiProvider::OpenRouterChat) {
                 ChatRequest request;
@@ -2419,64 +2502,311 @@ private slots:
         }
     }
 
+    void javaScriptPathCatalog()
+    {
+        const auto id = newId("paths");
+        ConversationFileStore store(id);
+        const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
+        QTemporaryDir share;
+        QVERIFY(share.isValid());
+        const auto root = QFileInfo(share.path()).canonicalFilePath();
+        const auto result = runScript(id, R"JS(
+            if (!Object.isFrozen(ALL_PATHS) || !Object.isFrozen(ALL_PATHS['/workspace']))
+                throw new Error('Mutable catalog');
+            print(ALL_PATHS);
+        )JS", {}, {{"docs", root}});
+        QVERIFY2(result["success"].toBool(), qPrintable(result["error"].toString()));
+        const auto paths = QJsonDocument::fromJson(result["prints"].toString().toUtf8()).object();
+        QCOMPARE(paths.size(), 3);
+        const auto home = paths["/workspace"].toObject();
+        const auto uploads = paths["/workspace/uploads"].toObject();
+        const auto docs = paths["/mnt/docs"].toObject();
+        QVERIFY(home["writable"].toBool());
+        QCOMPARE(uploads["writable"], QJsonValue(false));
+        QVERIFY(docs["writable"].toBool());
+        QVERIFY(!docs["description"].toString().isEmpty());
 #ifdef Q_OS_WIN
+        QCOMPARE(home["native"].toString(), QDir::toNativeSeparators(store.homePath()));
+        QCOMPARE(uploads["native"].toString(), QDir::toNativeSeparators(store.homePath() + "/uploads"));
+        QCOMPARE(docs["native"].toString(), QDir::toNativeSeparators(root));
+#else
+        for (const auto &entry : paths)
+            QVERIFY(!entry.toObject().contains("native"));
+#endif
+        QVERIFY(!QFileInfo::exists(store.rootPath()));
+        QVERIFY(runScript(id, "fs.mkdirSync('/workspace', {recursive:true})")["success"].toBool());
+        QVERIFY(QFileInfo(store.homePath()).isDir());
+        QVERIFY(!QFileInfo::exists(store.homePath() + "/uploads"));
+    }
+
+#ifdef Q_OS_WIN
+    void javaScriptWindowsPaths()
+    {
+        const auto id = newId("com-path");
+        const auto home = ConversationFileStore(id).homePath();
+        const auto result = runScript(id, R"JS(
+            const file = ALL_PATHS['/workspace'].native + "\\draft.docx";
+            print(file);
+            const dict = com.open('Scripting.Dictionary');
+            com.execute(dict, [{call:'Add',args:['file', file]}]);
+            print(com.execute(dict, [{get:'Item',args:['file']}]) === file);
+            com.execute(dict, [{call:'Add',args:['legacy', {path: '/workspace/file', write: true}]}]);
+        )JS");
+        QVERIFY2(result["error"].toString().contains("Unsupported COM argument"), qPrintable(result["error"].toString()));
+        QCOMPARE(result["prints"].toString(), QDir::toNativeSeparators(home + "/draft.docx") + "\ntrue\n");
+        QVERIFY(!QFileInfo::exists(home));
+    }
+
     void javaScriptWindowsAutomation()
     {
         const auto result = runScript(newId("com"), R"JS(
+            function expectError(fn, text) {
+                try { fn(); } catch (e) {
+                    if (e.message.includes(text)) return;
+                    throw e;
+                }
+                throw Error("Expected " + text);
+            }
             const dict = com.open('Scripting.Dictionary');
-            dict.call("Add","key",42);
-            print(dict.get("Count"),dict.get("Item","key"));
-            dict.set("Item","key","draft");
-            print(dict.get("Item","key"));
-            const nested = com.open("Scripting.Dictionary");
-            nested.call("Add",["nested",false]);
-            dict.call("Add","object",nested);
-            print(dict.get("Item","object").get("Item","nested"));
-            try { dict.get("NoSuchMember"); } catch (e) { print(e.message.includes("NoSuchMember")); }
-            dict.release();
-            dict.get("Count");
+            if ("navigate" in com) throw Error("Unexpected legacy COM alias");
+            if (dict.get || dict.call || dict.set || dict.release || dict.handle)
+                throw Error("Reference exposes the old API");
+            com.execute(dict, [{call:"Add",args:["key",42]}]);
+            print(com.execute(dict, [{get:"Count"}]), com.execute(dict, [{get:"Item",args:["key"]}]));
+            com.execute(dict, [{set:"Item",args:["key"],value:"draft"}]);
+            print(com.execute(dict, [{get:"Item",args:["key"]}]));
+            const child = com.open("Scripting.Dictionary");
+            com.execute(child, [{call:"Add",args:["nested",false]}]);
+            com.execute(dict, [{call:"Add",args:["object",child]}]);
+            com.execute(dict, [{set:"Item",args:["ref"],value:child}]);
+            com.release(child);
+            if (com.execute(dict, [{get:"Item",args:["ref"]},{get:"Count"}]) !== 1)
+                throw Error("Object assignment failed");
+            const steps = [{get:"Item",args:["object"]}, {get:"Item",args:["nested"]}];
+            for (let i=0; i<1040; ++i)
+                if (com.execute(dict, steps) !== false) throw Error("Chained COM operations");
+            for (let i=0; i<2080; ++i) {
+                const temp = com.execute(dict, [{get:"Item",args:["object"]}]);
+                com.release(temp);
+            }
+            const alias = dict;
+            expectError(() => com.execute(dict, [{get:"NoSuchMember"}]), "NoSuchMember");
+            expectError(() => com.execute(dict, []), "non-empty");
+            expectError(() => com.execute(dict, [{get:"Count"}, {get:"Text"}]), "object");
+            expectError(() => com.execute(1, [{get:"Count"}]), "reference");
+            expectError(() => com.execute(dict, [{set:"Item",value:2}, {get:"Count"}]), "last");
+            expectError(() => com.execute(dict, [{call:"Add",args:["x",child]}]), "released");
+            com.release(alias);
+            expectError(() => com.release(dict), "released");
+            expectError(() => com.inspect(dict), "released");
+            expectError(() => com.execute(dict, [{get:"Count"}]), "released");
         )JS");
-        QVERIFY(!result["success"].toBool());
-        QVERIFY2(result["error"].toString().contains("released"), qPrintable(result["error"].toString()));
-        QCOMPARE(result["prints"].toString(), QString("1 42\ndraft\nfalse\ntrue\n"));
+        QVERIFY2(result["success"].toBool(), qPrintable(result["error"].toString()));
+        QCOMPARE(result["prints"].toString(), QString("1 42\ndraft\n"));
+    }
+
+    void javaScriptComDiscovery()
+    {
+        const auto result = runScript(newId("discovery"), R"JS(
+            const matches = com.listServers("scripting.DICT");
+            print(matches.includes("Scripting.Dictionary"));
+            const dict = com.open("Scripting.Dictionary");
+            const info = com.inspect(dict, "iTeM");
+            print(info.type, info.members.includes("get Item(Key)"),
+                  info.members.every(s => s.toLowerCase().includes("item")));
+            print(com.inspect(dict, "absentMember").members.length);
+            print(com.inspect(dict).members.length > info.members.length);
+        )JS");
+        QVERIFY2(result["success"].toBool(), qPrintable(result["error"].toString()));
+        QCOMPARE(result["prints"].toString(), QString("true\nIDictionary true true\n0\ntrue\n"));
+    }
+
+    void javaScriptComExecutionDiagnostics()
+    {
+        const auto output = runScript(newId("com-steps"), R"JS(
+            const dict = com.open('Scripting.Dictionary');
+            function checkError(fn, hint) {
+                try { fn(); } catch (e) {
+                    if (e.message.includes(hint)) return;
+                    throw e;
+                }
+                throw Error("Missing hint: " + hint);
+            }
+            checkError(() => fs.readdirSync("C:\\temp"), "ALL_PATHS");
+            checkError(() => com.execute(dict, ["Count"]), "one object");
+            checkError(() => com.execute(dict, [{call:"Add",args:["oops",1]}], [{get:"Count"}]), "one array");
+            checkError(() => com.execute(dict, [{get:'Items'}]), 'call Items()');
+            checkError(() => com.execute(dict, [["Item","key"]]), "one object");
+            checkError(() => com.execute(dict, [{prop:"Count"}]), "one object");
+            checkError(() => com.execute(dict, [{get:"Count",call:"Keys"}]), "one object");
+            checkError(() => com.execute(dict, [{get:"Item",args:1}]), "args");
+            checkError(() => com.execute(dict, [{get:"Count",value:1}]), "Only a set");
+            checkError(() => com.execute(dict, [{set:"CompareMode"}]), "requires value");
+            checkError(() => com.execute(dict, [{set:"CompareMode",value:1},{set:"CompareMode",value:0}]), "last step");
+            checkError(() => com.execute(dict, [{call:"Add",args:["oops",1]}, "Count"]), "step 2");
+            checkError(() => com.execute(dict, [{call:"Add",args:["oops",1]}, {get:"Count",typo:1}]), "step 2");
+            print(com.execute(dict, [{get:"Count"}]));
+            com.execute(dict, [{call:"Add",args:["first",42]}]);
+            com.execute(dict, [{call:"Add",args:["second",false]}]);
+            print(com.execute(dict, [{call:"Keys"}]));
+            print(com.execute(dict, [{call:"Items"}]));
+            com.release(dict);
+        )JS");
+        QVERIFY2(output["success"].toBool(), qPrintable(output["error"].toString()));
+        QCOMPARE(output["prints"].toString(), "0\n[\"first\",\"second\"]\n[42,false]\n");
+    }
+
+    void manualExcelSmoke()
+    {
+        if (!qEnvironmentVariableIsSet("MYCHATTY_EXCEL_SMOKE"))
+            QSKIP("Manual smoke test");
+        QTemporaryDir folder;
+        QVERIFY(folder.isValid());
+        const auto root = QFileInfo(folder.path()).canonicalFilePath();
+        const auto output = runScript(newId("excel"), R"JS(
+            const xl = com.open('Excel.Application');
+            const execute = com.execute;
+            if (execute(xl,[{get:'Visible'}]) || execute(xl,[{get:'Workbooks'}, {get:'Count'}]) !== 0) {
+                com.release(xl);
+                throw Error('Expected an empty private Excel instance');
+            }
+            const path = ALL_PATHS['/mnt/test'].native + '\\sample.xlsx';
+            try {
+                const books = execute(xl,[{get:'Workbooks'}]);
+                try {
+                    const book = execute(books,[{call:'Add'}]);
+                    try {
+                        function checkHint(steps, hint) {
+                            try { execute(book, steps); }
+                            catch (e) {
+                                if (e.message.includes(hint)) return;
+                                throw e;
+                            }
+                            throw Error("Expected COM error with " + hint);
+                        }
+                        checkHint([{get:'Sheets'}, {call:'Item',args:[1]}], 'get Item(Index)');
+                        checkHint([{get:'Sheets'}, {get:'Item',args:[1]}, {get:'ChartObjects'}], 'call ChartObjects(');
+                        const sheet = execute(book,[{get:'Worksheets'}, {get:'Item',args:[1]}]);
+                        try {
+                            execute(sheet,[{get:'Range',args:['A1']}, {set:'Value2',value:'Title'}]);
+                            execute(sheet,[{get:'Range',args:['B2']}, {set:'Value2',value:42}]);
+                            execute(sheet,[{get:'Range',args:['A3']}, {set:'Value2',value:true}]);
+                        } finally { com.release(sheet); }
+                        execute(book,[{call:'SaveAs',args:[path,51]}]);
+                        if (execute(book,[{get:'FullName'}]) !== path) throw Error('Unexpected save destination');
+                    } finally { execute(book,[{call:'Close',args:[false]}]); com.release(book); }
+                    const copy = execute(xl,[{get:'Workbooks'}, {call:'Open',args:[path,0,true]}]);
+                    try {
+                        print(execute(copy,[{get:'Worksheets'}, {get:'Item',args:[1]}, {get:'Range',args:['A1:B3']}, {get:'Value2'}]));
+                        print(execute(copy,[{get:'Worksheets'}, {get:'Item',args:[1]}, {get:'Range',args:['A1:A3']}, {get:'Value2'}]));
+                    } finally { execute(copy,[{call:'Close',args:[false]}]); com.release(copy); }
+                } finally { com.release(books); }
+            } finally {
+                if (!execute(xl,[{get:'Visible'}]) && execute(xl,[{get:'Workbooks'}, {get:'Count'}]) === 0)
+                    execute(xl,[{call:'Quit'}]);
+                com.release(xl);
+            }
+        )JS", {}, {{"test", root}});
+        QVERIFY2(output["success"].toBool(), qPrintable(output["error"].toString()));
+        QCOMPARE(output["prints"].toString(), "[[\"Title\",null],[null,42],[true,null]]\n[[\"Title\"],[null],[true]]\n");
+    }
+
+    void javaScriptEmfImage()
+    {
+        // Generate a black rectangle on a white page without requiring Office.
+        HDC dc = CreateEnhMetaFileW(nullptr, nullptr, nullptr, nullptr);
+        QVERIFY(dc);
+        const auto drawn = PatBlt(dc, 0, 0, 200, 100, WHITENESS)
+            && PatBlt(dc, 50, 25, 100, 50, BLACKNESS);
+        HENHMETAFILE emf = CloseEnhMetaFile(dc);
+        QVERIFY(emf);
+        const auto cleanup = qScopeGuard([&] { DeleteEnhMetaFile(emf); });
+        QVERIFY(drawn);
+        const auto size = GetEnhMetaFileBits(emf, 0, nullptr);
+        QVERIFY(size > 88);
+        QByteArray data(size, Qt::Uninitialized);
+        QCOMPARE(GetEnhMetaFileBits(emf, size, reinterpret_cast<BYTE *>(data.data())), size);
+        const auto id = newId("emf");
+        ConversationFileStore store(id);
+        const auto removeFiles = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
+        QVERIFY(store.writeBytes("page.emf", data));
+        const auto output = runScript(id, R"JS(
+            const page = fs.readFileSync("page.emf");
+            try { emitImage(page.slice(0, 60)); } catch (e) { print(e.message); }
+            emitImage(page);
+        )JS");
+        QVERIFY2(output["success"].toBool(), qPrintable(output["error"].toString()));
+        QVERIFY(output["prints"].toString().contains("Invalid EMF length"));
+        const auto images = output["images"].toArray();
+        QCOMPARE(images.size(), 1);
+        const auto part = images.first().toObject();
+        QCOMPARE(part["mime"].toString(), "image/jpeg");
+        const auto image = QImage::fromData(QByteArray::fromBase64(part["data"].toString().toLatin1()), "JPEG");
+        QVERIFY(!image.isNull());
+        QVERIFY(image.width() > image.height());
+        QVERIFY(qGray(image.pixel(image.width()/2, image.height()/2)) < 30);
+        QVERIFY(qGray(image.pixel(1, 1)) > 225);
     }
 
     void manualWordSmoke()
     {
         if (!qEnvironmentVariableIsSet("MYCHATTY_WORD_SMOKE"))
             QSKIP("Manual smoke test");
-        const auto file = QDir::temp().filePath("MyChatty-Hello.docx");
+        const auto id = newId("word");
+        const auto file = ConversationFileStore(id).homePath() + "/MyChatty-Hello.docx";
         QVERIFY2(!QFile::exists(file), "Refusing to overwrite an existing MyChatty-Hello.docx");
-        const auto output = runScript(newId("word"), R"JS(
-            const filename = com.tempDir + "\\MyChatty-Hello.docx";
+        const auto output = runScript(id, R"JS(
+            fs.mkdirSync('/workspace', {recursive:true});
+            const filename = ALL_PATHS['/workspace'].native + "\\MyChatty-Hello.docx";
             const word = com.open('Word.Application');
+            const execute = com.execute;
+            if (execute(word, [{get:'Visible'}]) || execute(word, [{get:'Documents'}, {get:'Count'}]) !== 0) {
+                com.release(word);
+                throw new Error('Expected an empty private Word instance');
+            }
             try {
-                const docs = word.get('Documents');
-                const doc = docs.call('Add');
+                const doc = execute(word, [{get:'Documents'}, {call:'Add'}]);
                 try {
-                    doc.get('Content').set('Text', 'Greeting\rHello world!');
-                    doc.get('Paragraphs').call('Item',1).get('Range').set('Style',-2);
-                    doc.call('SaveAs2', filename, 16);
+                    execute(doc, [{get:'Content'}, {set:'Text',value:'Greeting\rHello world!'}]);
+                    execute(doc, [{get:'Paragraphs'}, {call:'Item',args:[1]}, {get:'Range'}, {set:'Style',value:-2}]);
+                    execute(doc, [{call:'SaveAs2',args:[filename, 16]}]);
                     print("Saved", filename);
-                } finally { doc.call('Close',0); }
-                const saved = docs.call('Open', filename, false, true, false);
+                } finally { execute(doc, [{call:'Close',args:[0]}]); com.release(doc); }
+                const saved = execute(word, [{get:'Documents'}, {call:'Open',args:[filename,com.missing,true,false]}]);
                 try {
-                    print(saved.get('Content').get('Text').trim());
-                    const style = saved.get('Paragraphs').call('Item',1).get('Range').get('Style');
-                    if (style.get('NameLocal') !== saved.get('Styles').call('Item',-2).get('NameLocal'))
+                    print(execute(saved, [{get:'Content'}, {get:'Text'}]).trim());
+                    const style = execute(saved, [{get:'Paragraphs'}, {call:'Item',args:[1]}, {get:'Range'}, {get:'Style'}, {get:'NameLocal'}]);
+                    if (style !== execute(saved, [{get:'Styles'}, {call:'Item',args:[-2]}, {get:'NameLocal'}]))
                         throw new Error('Missing Heading 1');
-                    saved.call('Repaginate');
-                    const win = saved.get('ActiveWindow');
-                    win.get('View').set('Type',3);
-                    const pages = win.get('ActivePane').get('Pages');
-                    print(pages.get('Count'));
-                    emitImage(pages.call('Item',1).getImage('EnhMetaFileBits'));
-                } finally { saved.call('Close',0); }
-            } finally { word.call('Quit',0); }
+                    execute(saved, [{call:'Repaginate'}]);
+                    execute(saved, [{get:'ActiveWindow'}, {get:'View'}, {set:'Type',value:3}]);
+                    const pages = execute(saved, [{get:'ActiveWindow'}, {get:'ActivePane'}, {get:'Pages'}]);
+                    print(execute(pages, [{get:'Count'}]));
+                    const page = execute(pages, [{call:'Item',args:[1]}, {get:'EnhMetaFileBits'}]);
+                    com.release(pages);
+                    if (!Buffer.isBuffer(page) || page.slice(40,44).toString() !== ' EMF')
+                        throw new Error('Expected raw Word EMF bytes');
+                    emitImage(page);
+                } finally { execute(saved, [{call:'Close',args:[0]}]); com.release(saved); }
+            } finally {
+                if (!execute(word, [{get:'Visible'}]) && execute(word, [{get:'Documents'}, {get:'Count'}]) === 0)
+                    execute(word, [{call:'Quit',args:[0]}]);
+                com.release(word);
+            }
         )JS");
         QVERIFY2(output["success"].toBool(), qPrintable(QString::fromUtf8(QJsonDocument(output).toJson())));
         QVERIFY(QFile::exists(file));
         QCOMPARE(output["images"].toArray().size(), 1);
+        const auto part = output["images"].toArray().first().toObject();
+        QCOMPARE(part["mime"].toString(), "image/jpeg");
+        const auto jpeg = QByteArray::fromBase64(part["data"].toString().toLatin1());
+        const auto page = QImage::fromData(jpeg, "JPEG");
+        QVERIFY(!page.isNull());
+        QFile preview(file + ".jpg");
+        QVERIFY(preview.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        QCOMPARE(preview.write(jpeg), jpeg.size());
+        preview.close();
+        qInfo().noquote() << preview.fileName() << page.size();
         QVERIFY(output["prints"].toString().endsWith("Greeting\rHello world!\n1\n"));
     }
 #endif
@@ -2586,29 +2916,33 @@ private slots:
         ConversationFileStore store(id);
         const auto cleanup = qScopeGuard([&] { QDir(store.rootPath()).removeRecursively(); });
         const auto result = runScript(id, R"JS(
-            print(fs.readdirSync('/').join(), fs.readdirSync('mnt/./').join());
+            print(fs.readdirSync('/').join(), fs.readdirSync('/mnt/./').join());
             if (!fs.statSync('/mnt').isDirectory() ||
                 !fs.readdirSync('/mnt', {withFileTypes:true}).every(e => e.isDirectory()))
                 throw Error('Expected mount directories');
             fs.mkdirSync('/mnt/data/output');
             fs.writeFileSync('/mnt/data/output/file', 'hello');
-            fs.writeFileSync('mnt/data-2/copy', fs.readFileSync('/mnt/data/output/file'));
+            fs.writeFileSync('/mnt/data-2/copy', fs.readFileSync('/mnt/data/output/file'));
+            fs.writeFileSync('mnt/data-2/copy', 'private');
+            if (fs.readFileSync('/workspace/mnt/data-2/copy','utf8') !== 'private')
+                throw Error('Relative paths must stay private');
             fs.unlinkSync('/mnt/data/output/file');
         )JS", {}, folders);
         QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
-        QCOMPARE(result.value("prints").toString(), "mnt data,data-2\n");
+        QCOMPARE(result.value("prints").toString(), "mnt,workspace data,data-2\n");
         QVERIFY(dir.exists("a/data/output"));
         QVERIFY(!dir.exists("a/data/output/file"));
         QFile copy(dir.filePath("b/data/copy"));
         QVERIFY(copy.open(QIODevice::ReadOnly));
         QCOMPARE(copy.readAll(), "hello");
-        QVERIFY(!store.exists("/mnt"));
+        QVERIFY(store.exists("/workspace/mnt/data-2/copy"));
         store.setSharedFolders(folders);
         QVERIFY(store.exists("/mnt"));
         QVERIFY(!store.remove("/mnt/data"));
         QVERIFY(!store.writeText("/mnt/data/../escape", "bad"));
         QVERIFY(!store.writeText("/mnt/missing/file", "bad"));
         QVERIFY(!store.writeText("/mnt/data/../../../escape", "bad"));
+        QVERIFY(!store.writeText("/workspace/../mnt/data/escape", "bad"));
 #ifdef Q_OS_UNIX
         QVERIFY(QFile::link(dir.filePath("b"), dir.filePath("a/data/link")));
         QVERIFY(!store.exists("/mnt/data/link/data/copy"));
@@ -2716,7 +3050,11 @@ private slots:
                   fs.existsSync('.'), fs.readdirSync('/'), fs.existsSync('missing'));
         )JS");
         QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
-        QCOMPARE(result.value("prints").toString(), "/ / / true [] false\n");
+        QCOMPARE(result.value("prints").toString(), "/workspace /workspace /workspace true [\"workspace\"] false\n");
+        QVERIFY(store.isDirectory("/workspace"));
+        QVERIFY(store.stat("/workspace")["directory"].toBool());
+        QVERIFY(!store.writeText("/workspace", "bad"));
+        QVERIFY(!store.writeText("/workspace/../escape", "bad"));
         QVERIFY(!runScript(id, "fs.readFileSync('missing')").value("success").toBool());
         QVERIFY(!runScript(id, "require('child_process')").value("success").toBool());
         QVERIFY(!runScript(id, "fs.writeFileSync('../escape','x')").value("success").toBool());
@@ -2733,14 +3071,14 @@ private slots:
         QVERIFY(QFileInfo::exists(store.homePath() + "/.note"));
         result = runScript(id, R"JS(
             const f = require('fs');
-            print(f.readFileSync('.note','utf8'), f.readFileSync('/a/b/empty').length === 0,
+            print(f.readFileSync('.note','utf8'), f.readFileSync('/workspace/a/b/empty').length === 0,
                   f.readdirSync('.').includes('.note'));
             f.unlinkSync('.note');
         )JS");
         QVERIFY2(result.value("success").toBool(), qPrintable(result.value("error").toString()));
         QCOMPARE(result.value("prints").toString(), "héllo true true\n");
         QVERIFY(!store.exists(".note"));
-        QCOMPARE(runScript(newId("other"), "print(fs.readdirSync('/'))").value("prints").toString(), "[]\n");
+        QCOMPARE(runScript(newId("other"), "print(fs.readdirSync('/workspace'))").value("prints").toString(), "[]\n");
     }
 
     void javaScriptHomeProtectsAttachmentsAndCache()
@@ -2753,7 +3091,12 @@ private slots:
         QVERIFY(!store.importDataAttachment("a.txt", "original").isEmpty());
         QCOMPARE(store.list(), QStringList{"uploads"});
         QVERIFY(!store.writeText("a/../uploads/a.txt", "overwrite"));
-        QVERIFY(!store.remove("/uploads/a.txt"));
+        QVERIFY(!store.exists("/uploads/a.txt"));
+        QVERIFY(!store.writeText("/notes.txt", "legacy"));
+        QVERIFY(!store.writeText("/mnt/missing/file", "legacy"));
+        QVERIFY(!store.writeText("/workspace/uploads/a.txt", "overwrite"));
+        QVERIFY(!store.remove("/workspace/uploads/a.txt"));
+        QCOMPARE(store.readText("/workspace/uploads/a.txt").toString(), "original");
         QCOMPARE(store.readText("uploads/a.txt").toString(), "original");
 #ifdef Q_OS_UNIX
         QVERIFY(QFile::link(store.rootPath(), store.homePath() + "/link"));
@@ -2775,7 +3118,7 @@ private slots:
 
     void scriptSessionProvidesScopedJavaScriptFs()
     {
-        auto result = runScript("test-js-fs", "fs.writeText('/tmp/result.txt', 'hello fs'); print(fs.readText('/tmp/result.txt'));");
+        auto result = runScript("test-js-fs", "fs.writeText('/workspace/tmp/result.txt', 'hello fs'); print(fs.readText('/workspace/tmp/result.txt'));");
         QVERIFY(result.value("success").toBool());
         QCOMPARE(result.value("prints").toString(), QString("hello fs\n"));
 

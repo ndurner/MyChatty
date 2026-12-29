@@ -9,6 +9,7 @@
 #include <QList>
 #include <QMetaType>
 #include <QMimeType>
+#include <QStringList>
 #include <QUrl>
 
 namespace MyChatty {
@@ -64,6 +65,7 @@ struct ChatRequest {
     QString anthropicWorkspaceId;
     bool anthropicBearer = false;
     bool anthropicSafeguards = false;
+    QStringList trustedDirectories;
     QString openRouterPdfEngine = QStringLiteral("cloudflare-ai");
     bool enableWebSearch = false;
     bool useExaSearch = false;

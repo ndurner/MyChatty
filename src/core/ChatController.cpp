@@ -643,6 +643,19 @@ ChatRequest ChatController::makeRequest() const
     request.useExaSearch = m_settings && m_settings->exaSearchEnabled();
     request.hasSharedFolders = !m_sharedFolders.isEmpty();
     request.enableJavaScriptUse = m_settings && m_settings->javaScriptUseEnabled();
+    // Keep the turn's workspace snapshot even if review is enabled mid-turn.
+    // Only the safeguards payload sends these host paths to the reviewer.
+    if (request.enableJavaScriptUse && request.model.provider == ApiProvider::AnthropicMessages) {
+        if (!m_currentConversationId.isEmpty()) {
+            request.trustedDirectories.append("/workspace");
+            request.trustedDirectories.append(QDir::toNativeSeparators(ConversationFileStore(m_currentConversationId).homePath()));
+        }
+        for (auto it = m_sharedFolders.cbegin(); it != m_sharedFolders.cend(); ++it) {
+            request.trustedDirectories.append("/mnt/" + it.key());
+            request.trustedDirectories.append(QDir::toNativeSeparators(it.value()));
+        }
+        request.trustedDirectories.removeDuplicates();
+    }
     request.enableWebBrowser = m_settings && m_settings->webBrowserEnabled();
     request.enablePageScreenshots = m_settings && m_settings->pageScreenshotsEnabled();
     request.stream = true;
@@ -1075,15 +1088,7 @@ void ChatController::requestToolApproval(ToolBatch batch, const ToolCall &call)
     const bool script = call.name == "eval_javascript";
     const QString action = script ? call.arguments.value("javascript_source_code").toString()
         : call.name + " " + QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact));
-    QString reason = call.reviewReason;
-#ifdef Q_OS_WIN
-    if (script) {
-        if (!reason.isEmpty())
-            reason += "\n";
-        reason += "Windows COM is available. Scripts can run programs, access unshared files and send mail.";
-    }
-#endif
-    reviewApproval({{"type", "tool_review"}, {"tool", call.name}, {"reason", reason},
+    reviewApproval({{"type", "tool_review"}, {"tool", call.name}, {"reason", call.reviewReason},
                     {"arguments", action}}, action, !call.reviewReason.isEmpty());
 }
 

@@ -22,10 +22,11 @@ public:
     QString importAttachment(const Attachment &attachment) const;
     QString importDataAttachment(const QString &fileName, const QByteArray &bytes) const;
 
+    Q_INVOKABLE QVariantMap pathCatalog() const;
     Q_INVOKABLE bool isDirectory(const QString &path) const;
     Q_INVOKABLE QVariantMap stat(const QString &path) const;
     Q_INVOKABLE bool makeDirectory(const QString &path, bool recursive);
-    Q_INVOKABLE QStringList list(const QString &path = QStringLiteral("/")) const;
+    Q_INVOKABLE QStringList list(const QString &path = QStringLiteral("/workspace")) const;
     Q_INVOKABLE QVariant readBytes(const QString &path) const;
     Q_INVOKABLE bool writeBytes(const QString &path, const QByteArray &bytes);
     Q_INVOKABLE QVariant readText(const QString &path) const;
@@ -34,10 +35,10 @@ public:
     Q_INVOKABLE bool remove(const QString &path);
 
 private:
-    friend class ComTools;
     enum class Access { Read, Write, Import };
+    enum class VirtualDirectory { None, Root, Mounts };
     QString resolvePath(const QString &path, Access access = Access::Read, bool createParents = false,
-                        bool *mountDirectory = nullptr) const;
+                        VirtualDirectory *directory = nullptr) const;
     QString safeFileName(const QString &fileName) const;
 
     SharedFolders m_sharedFolders;
