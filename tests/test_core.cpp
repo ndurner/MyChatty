@@ -396,7 +396,7 @@ private slots:
                 auto *network = new FixtureNetwork;
                 network->setParent(this);
                 network->replies = {
-                    R"({"data":[{"id":"first","display_name":"One","capabilities":{"effort":{"supported":true,"low":{"supported":true},"high":{"supported":true},"max":{"supported":false}},"image_input":{"supported":false}}}],"last_id":"first","has_more":true})",
+                    R"({"data":[{"id":"first","display_name":"One","max_tokens":64000,"capabilities":{"effort":{"supported":true,"low":{"supported":true},"high":{"supported":true},"max":{"supported":false}},"image_input":{"supported":false}}}],"last_id":"first","has_more":true})",
                     R"({"data":[{"id":"second"},{"id":"first"}],"has_more":false})"
                 };
                 connect(network, &QNetworkAccessManager::finished, this, [this](QNetworkReply *reply) {
@@ -422,6 +422,7 @@ private slots:
         QCOMPARE(controller.modelOptions().size(), 2);
         QCOMPARE(controller.selectedModel(), "first");
         QCOMPARE(controller.selectedMenuTitle(), "One");
+        QCOMPARE(store.anthropicModels().first().toObject().value("max_tokens").toInt(), 64000);
         QCOMPARE(controller.effortOptions(), QVariantList({"Default", "Low", "High"}));
         QVERIFY(!controller.modelOptions().first().toMap().value("supportsImages").toBool());
         controller.selectModel("second");
@@ -458,6 +459,46 @@ private slots:
                     QCOMPARE(payload.value("output_config").toObject().value("effort").toString(), available);
             }
         }
+    }
+
+    void anthropicOutputBudget()
+    {
+        const QString route = "claude-gateway-fireworks-route-deepseek-v4p1-flash-1017";
+        ChatRequest request;
+        AnthropicMessagesProtocolAdapter adapter;
+        const auto budget = [&] { return adapter.buildPayload(request).value("max_tokens").toInt(); };
+        request.model = ModelCatalog::anthropicModel("unknown");
+        QCOMPARE(budget(), 8192);
+        request.model = ModelCatalog::anthropicModel(route);
+        QCOMPARE(budget(), 32768);
+        request.model = ModelCatalog::anthropicModel(route, {{"max_tokens", 65536}});
+        QCOMPARE(budget(), 65536);
+        request.model = ModelCatalog::anthropicModel("small", {{"max_tokens", 4096}});
+        QCOMPARE(budget(), 4096);
+        request.maxOutputTokens = 512;
+        QCOMPARE(budget(), 512);
+    }
+
+    void outputLimitNotice()
+    {
+        ChatMessage message;
+        message.role = "assistant";
+        message.reasoning = "Thinking";
+        message.rawResponse = {{"stop_reason", "max_tokens"}};
+        ChatMessageModel model;
+        model.setMessages({message});
+        const auto reached = [&] {
+            return model.data(model.index(0), ChatMessageModel::OutputLimitReachedRole).toBool();
+        };
+        QVERIFY(reached());
+        QVERIFY(!model.data(model.index(0), ChatMessageModel::ToolOnlyRole).toBool());
+        QVERIFY(model.messages().first().text.isEmpty());
+        message.text = "Partial answer";
+        model.update(0, message);
+        QVERIFY(reached());
+        message.rawResponse["stop_reason"] = "end_turn";
+        model.update(0, message);
+        QVERIFY(!reached());
     }
 
     void anthropicPayloadAndContinuation()
@@ -589,6 +630,31 @@ private slots:
         QTRY_COMPARE(completed.count(), 1);
         result = completed.first().first().value<ChatResult>();
         QVERIFY(!adapter.extractToolCalls(result).first().reviewReason.isEmpty());
+    }
+
+    void anthropicTruncatedToolInput()
+    {
+        FixtureNetwork network;
+        AnthropicAPI client(&network);
+        ChatRequest request;
+        request.model = ModelCatalog::anthropicModel("fixture");
+        const QByteArray stream =
+            "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\"}}\n\n"
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"test\"}}\n\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n"
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n"
+            "data: {\"type\":\"message_stop\"}\n\n";
+        network.replies = {stream, QByteArray(stream).replace("max_tokens", "tool_use")};
+        QSignalSpy completed(&client, &ApiClient::completed);
+        QSignalSpy failed(&client, &ApiClient::failed);
+        client.send(request);
+        QTRY_COMPARE(failed.count(), 1);
+        QVERIFY(failed.first().first().toString().contains("output token limit"));
+        client.send(request);
+        QTRY_COMPARE(failed.count(), 2);
+        QVERIFY(!failed.last().first().toString().contains("output token limit"));
+        QVERIFY(completed.isEmpty());
     }
 
     void anthropicToolBatchRequiresExplicitReview()

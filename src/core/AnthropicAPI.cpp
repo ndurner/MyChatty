@@ -60,7 +60,7 @@ void AnthropicAPI::send(const ChatRequest &request)
     m_result = {};
     m_error.clear();
     m_body.clear();
-    m_started = m_openBlock = m_finalDelta = m_stopped = false;
+    m_started = m_openBlock = m_finalDelta = m_stopped = m_invalidToolInput = false;
     m_stream = request.stream;
     const auto payload = protocolAdapter(request.model.provider).buildPayload(request);
     m_reply = m_network->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
@@ -114,9 +114,11 @@ void AnthropicAPI::handleEvent(const QByteArray &data)
             m_openBlock = false;
             if (!m_input.isEmpty()) {
                 const auto doc = QJsonDocument::fromJson(m_input);
-                if (!doc.isObject())
-                    return malformed();
-                block["input"] = doc.object();
+                // The stop reason arrives later and can explain a partial JSON argument.
+                if (doc.isObject())
+                    block["input"] = doc.object();
+                else
+                    m_invalidToolInput = true;
             }
         } else if (kind == "input_json_delta") {
             if (!delta.value("partial_json").isString())
@@ -189,6 +191,10 @@ void AnthropicAPI::finish()
         if (block.value("type") == "tool_use")
             ++calls;
     }
+    if (m_error.isEmpty() && (calls || m_invalidToolInput) && response.value("stop_reason") == "max_tokens")
+        m_error = "Response cut short. The model reached its output token limit. No tools were run.";
+    if (m_error.isEmpty() && m_invalidToolInput)
+        m_error = "Invalid tool input. No tools were run.";
     if (m_error.isEmpty() && (calls || response.value("stop_reason") == "tool_use")
         && (!calls || AnthropicMessagesProtocolAdapter().extractToolCalls(m_result).size() != calls))
         m_error = "Incomplete or invalid tool call. No tools were run.";

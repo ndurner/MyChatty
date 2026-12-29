@@ -46,6 +46,10 @@ ModelInfo ModelCatalog::anthropicModel(const QString &id, const QJsonObject &met
     if (model.menuTitle.isEmpty())
         model.menuTitle = model.apiModel;
     model.capabilities = metadata.value("capabilities").toObject();
+    model.maxOutputTokens = metadata.value("max_tokens").toInt();
+    // Older caches and some gateways only supply the model ID and name.
+    if (model.maxOutputTokens <= 0 && model.apiModel == "claude-gateway-fireworks-route-deepseek-v4p1-flash-1017")
+        model.maxOutputTokens = 32768;
     model.supportsImages = model.capabilities.value("image_input").toObject().value("supported").toBool(true);
     model.supportsFiles = model.capabilities.value("pdf_input").toObject().value("supported").toBool(true);
     return model;

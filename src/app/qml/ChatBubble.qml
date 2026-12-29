@@ -10,6 +10,7 @@ Item {
     required property string html
     required property var blocks
     required property string reasoning
+    required property bool outputLimitReached
     required property var attachments
     required property bool streaming
     required property var toolCalls
@@ -536,6 +537,16 @@ Item {
                         onLoaded: item.block = block
                     }
                 }
+            }
+
+            Text {
+                visible: root.outputLimitReached
+                width: parent.width
+                text: qsTr("Response cut short. The model reached its output token limit.")
+                wrapMode: Text.Wrap
+                color: "#935000"
+                font.pixelSize: 14
+                font.weight: Font.DemiBold
             }
 
             Row {

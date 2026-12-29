@@ -27,6 +27,7 @@ struct ModelInfo {
     QString countryFlag;
     QString providerCategory;
     QJsonObject capabilities;
+    int maxOutputTokens = 0;
 };
 
 class ModelCatalog {

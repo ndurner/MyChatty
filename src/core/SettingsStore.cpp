@@ -316,6 +316,7 @@ void SettingsStore::fetchAnthropicPage(const QString &cursor)
                 if (!id.isEmpty() && !m_modelIds.contains(id)) {
                     m_modelIds.insert(id);
                     m_pages.append(QJsonObject{{"id", id}, {"display_name", row.value("display_name")},
+                                                {"max_tokens", row.value("max_tokens")},
                                                 {"capabilities", row.value("capabilities")}});
                 }
             }

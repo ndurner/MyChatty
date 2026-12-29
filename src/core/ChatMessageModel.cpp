@@ -221,6 +221,8 @@ QVariant ChatMessageModel::data(const QModelIndex &index, int role) const
         return toolCallsForMessage(m_messages, index.row());
     case ToolOnlyRole:
         return isToolOnlyMessage(message);
+    case OutputLimitReachedRole:
+        return message.isAssistant() && message.rawResponse.value("stop_reason") == "max_tokens";
     case ApprovalRole:
         return message.approval.toVariantMap();
     case ReasoningRole:
@@ -262,6 +264,7 @@ QHash<int, QByteArray> ChatMessageModel::roleNames() const
         {ToolCallsRole, "toolCalls"},
         {ToolOnlyRole, "toolOnly"},
         {ApprovalRole, "approval"},
+        {OutputLimitReachedRole, "outputLimitReached"},
     };
 }
 

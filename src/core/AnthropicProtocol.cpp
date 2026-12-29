@@ -78,9 +78,10 @@ QJsonArray historyForMessages(const ChatRequest &request)
 
 QJsonObject AnthropicMessagesProtocolAdapter::buildPayload(const ChatRequest &request) const
 {
+    const int defaultBudget = request.model.maxOutputTokens > 0 ? request.model.maxOutputTokens : 8192;
     QJsonObject body{
         {"model", request.model.apiModel}, {"messages", historyForMessages(request)},
-        {"max_tokens", request.maxOutputTokens > 0 ? request.maxOutputTokens : 8192},
+        {"max_tokens", request.maxOutputTokens > 0 ? request.maxOutputTokens : defaultBudget},
         {"stream", request.stream}
     };
     if (!request.customInstructions.trimmed().isEmpty())

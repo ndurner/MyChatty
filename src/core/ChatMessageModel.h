@@ -24,6 +24,7 @@ public:
         ToolCallsRole,
         ToolOnlyRole,
         ApprovalRole,
+        OutputLimitReachedRole,
     };
 
     explicit ChatMessageModel(QObject *parent = nullptr);

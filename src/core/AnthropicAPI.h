@@ -22,6 +22,7 @@ private:
     bool m_stream = false;
     bool m_started = false;
     bool m_openBlock = false;
+    bool m_invalidToolInput = false;
     bool m_finalDelta = false;
     bool m_stopped = false;
 };
