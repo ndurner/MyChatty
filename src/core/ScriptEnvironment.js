@@ -183,6 +183,17 @@
             if (!accepted) reject(new TypeError("Expected an HTTP(S) URL without credentials"));
         });
     };
+    const catalog = JSON.parse(host.toolCatalog());
+    const tools = Object.create(null);
+    for (const entry of catalog) {
+        const name = entry.name;
+        tools[name] = function (args = {}) {
+            return JSON.parse(host.callTool(name, JSON.stringify(args)));
+        };
+        Object.freeze(entry);
+    }
+    global.ALL_TOOLS = Object.freeze(catalog);
+    global.tools = Object.freeze(tools);
     global.print = print;
     global.console = Object.freeze({ log: print });
     global.fs = fs;

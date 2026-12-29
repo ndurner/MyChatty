@@ -82,6 +82,7 @@ public:
     Q_INVOKABLE void attachFiles(const QVariant &urls, const QString &origin);
     Q_INVOKABLE void removePendingAttachment(const QString &id);
     Q_INVOKABLE void copyMessage(int row);
+    Q_INVOKABLE void copyThreadId(const QString &id);
     Q_INVOKABLE void amendUserMessage(int row, const QString &text);
     Q_INVOKABLE void forkConversation(int row);
     Q_INVOKABLE void shareMessage(int row);
@@ -160,6 +161,7 @@ private:
     void reviewApproval(QJsonObject approval, const QString &action, bool mandatory = false);
     void showApproval(QJsonObject approval);
     void approvePending(bool fetch);
+    void requestThreadAccess(const QString &name, const QString &id);
     void dispatchScriptFetches();
     void startScriptFetch(ScriptSession::Request fetch);
     void finishScriptFetch(int id, QVariantMap response, const QString &error = {});
@@ -212,6 +214,8 @@ private:
     ChatRequest m_turnRequest;
     std::unique_ptr<ExaSearch> m_exaSearch;
     std::unique_ptr<ScriptSession> m_script;
+    QJsonObject m_threadAccess;
+    QSet<QString> m_scriptGrants;
     QList<ScriptSession::Request> m_fetchQueue;
     QSet<QNetworkReply *> m_fetchReplies;
     QSet<QString> m_fetchOrigins;

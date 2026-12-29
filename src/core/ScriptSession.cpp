@@ -1,13 +1,17 @@
 #include "ScriptSession.h"
 #include "ConversationFileStore.h"
+#include "ThreadTools.h"
 
 #include <QEventLoop>
 #include <QFile>
 #include <QJSEngine>
+#include <QJsonDocument>
 #include <QThread>
 
 #include <condition_variable>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 namespace MyChatty {
@@ -21,6 +25,26 @@ QJsonObject failure(const QString &message)
 class ScriptHost : public QObject {
     Q_OBJECT
 public:
+    std::function<QJsonObject(const QString &, const QJsonObject &)> execute;
+
+    Q_INVOKABLE QString toolCatalog() const
+    {
+        QJsonArray catalog;
+        if (execute) {
+            for (const auto &definition : ThreadTools::definitions())
+                catalog.append(definition);
+        }
+        return QString::fromUtf8(QJsonDocument(catalog).toJson(QJsonDocument::Compact));
+    }
+
+    Q_INVOKABLE QString callTool(const QString &name, const QString &json) const
+    {
+        const auto args = QJsonDocument::fromJson(json.toUtf8());
+        const auto result = execute && args.isObject()
+            ? execute(name, args.object()) : failure("Expected a tool and an argument object.");
+        return QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact));
+    }
+
     Q_INVOKABLE QByteArray encode(const QString &text, const QString &encoding) const
     {
         if (encoding == "hex")
@@ -78,8 +102,15 @@ bool ScriptSession::validUrl(const QUrl &url)
 class ScriptWorker final : public QThread {
     Q_OBJECT
 public:
-    ScriptWorker(QString id, QString code, const SharedFolders &folders)
-        : conversationId(std::move(id)), source(std::move(code)), sharedFolders(folders) {}
+    ScriptWorker(QString id, QString code, const SharedFolders &folders, const QList<Conversation> &threads)
+        : conversationId(std::move(id)), source(std::move(code)), sharedFolders(folders), threads(threads) {}
+
+    void resolveThreadAccess(bool approved)
+    {
+        std::lock_guard lock(mutex);
+        decision = approved;
+        changed.notify_one();
+    }
 
     // Called directly from the controller thread. A queued interrupt could
     // never run while evaluate() or a Promise callback is busy.
@@ -100,6 +131,7 @@ public:
     }
 
 signals:
+    void threadAccessRequested(const QString &name, const QString &threadId);
     void fetchRequested(const QList<MyChatty::ScriptSession::Request> &requests);
     void completed(const QJsonObject &output);
 
@@ -113,6 +145,8 @@ private:
     const QString conversationId;
     const QString source;
     const SharedFolders sharedFolders;
+    const QList<Conversation> threads;
+    std::optional<bool> decision;
     std::mutex mutex;
     std::condition_variable changed;
     QList<Reply> replies;
@@ -145,6 +179,24 @@ private:
             return failure("Cannot load JavaScript environment");
 
         ScriptHost host;
+        if (!threads.isEmpty()) {
+            host.execute = [this](const QString &name, const QJsonObject &args) {
+                const auto id = args.value("threadId").toString();
+                if (name == "read_thread" && id.isEmpty())
+                    return failure("threadId is required.");
+                // Pause only the worker. Fetch replies can queue while the UI asks for access.
+                std::unique_lock lock(mutex);
+                if (cancelled)
+                    return failure("JavaScript cancelled");
+                decision.reset();
+                emit threadAccessRequested(name, id);
+                changed.wait(lock, [this] { return cancelled || decision.has_value(); });
+                if (cancelled || !*decision)
+                    return failure("Conversation access denied.");
+                lock.unlock();
+                return ThreadTools::execute(threads, name, args);
+            };
+        }
         ConversationFileStore fs(conversationId);
         fs.setSharedFolders(sharedFolders);
         QJSEngine::setObjectOwnership(&host, QJSEngine::CppOwnership);
@@ -223,16 +275,23 @@ void ScriptSession::cancel()
         m_worker->cancel();
 }
 
-void ScriptSession::start(const QString &source, const SharedFolders &folders)
+void ScriptSession::start(const QString &source, const SharedFolders &folders, const QList<Conversation> &threads)
 {
-    auto *worker = new ScriptWorker(m_conversationId, source, folders);
+    auto *worker = new ScriptWorker(m_conversationId, source, folders, threads);
     m_worker = worker;
     // The thread cleans itself up after unwinding. Stop never joins it on
     // the GUI thread, even if a native filesystem operation is in progress.
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    connect(worker, &ScriptWorker::threadAccessRequested, this, &ScriptSession::threadAccessRequested, Qt::QueuedConnection);
     connect(worker, &ScriptWorker::fetchRequested, this, &ScriptSession::fetchRequested, Qt::QueuedConnection);
     connect(worker, &ScriptWorker::completed, this, &ScriptSession::completed, Qt::QueuedConnection);
     worker->start();
+}
+
+void ScriptSession::resolveThreadAccess(bool approved)
+{
+    if (m_worker)
+        m_worker->resolveThreadAccess(approved);
 }
 
 void ScriptSession::resume(int id, QVariantMap response, QString error)

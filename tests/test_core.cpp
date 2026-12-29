@@ -13,6 +13,7 @@
 #include "SseParser.h"
 #include "ScriptSession.h"
 #include "WebPageText.h"
+#include "ThreadTools.h"
 
 #include <QJsonDocument>
 #include <QDir>
@@ -287,6 +288,146 @@ private slots:
         QStandardPaths::setTestModeEnabled(true);
         // Windows QSettings needs an organization for the test registry path.
         QCoreApplication::setOrganizationName("MyChattyTests");
+    }
+
+    void threadHistory()
+    {
+        Conversation c;
+        c.id = "conv_1";
+        c.systemPrompt = "private";
+        ChatMessage user;
+        user.id = "u1";
+        user.role = "user";
+        user.text = "first question";
+        ChatMessage assistant;
+        assistant.role = "assistant";
+        assistant.id = "a1";
+        assistant.reasoning = "private";
+        assistant.rawResponse = {{"secret", "private"}};
+        assistant.rawOutputItems = QJsonArray{
+            QJsonObject{{"type", "thinking"}, {"thinking", "private"}},
+            QJsonObject{{"type", "tool_use"}, {"id", "call"}, {"name", "search"},
+                        {"input", QJsonObject{{"query", "something"}}}}};
+        ChatMessage output;
+        output.role = "assistant";
+        output.id = "out";
+        output.rawOutputItems = QJsonArray{QJsonObject{{"type", "tool_result"},
+            {"tool_use_id", "call"}, {"content", "long result"}}};
+        c.messages = {user, assistant, output};
+        user.id = "u2";
+        user.text = "follow up";
+        c.messages.append(user);
+        assistant.rawOutputItems = {};
+        assistant.id = "a2";
+        assistant.text = "full answer";
+        c.messages.append(assistant);
+
+        auto read = [&](QJsonObject args) {
+            args["threadId"] = c.id;
+            return ThreadTools::execute({c}, "read_thread", args);
+        };
+        auto latest = read({{"itemLimit", 1}, {"maxOutputCharsPerItem", 2}});
+        const auto turn = latest["turns"].toArray().first().toObject();
+        QCOMPARE(turn["items"].toArray().first().toObject()["text"].toString(), assistant.text);
+        auto previous = read({{"itemCursor", turn["nextItemCursor"]}});
+        QCOMPARE(previous["items"].toArray().first().toObject()["id"].toString(), user.id);
+        auto older = read({{"cursor", latest["page"].toObject()["nextCursor"]}});
+        QVERIFY(!QJsonDocument(older).toJson().contains("long result"));
+        auto both = read({{"turnLimit", 2}, {"includeOutputs", true}, {"maxOutputCharsPerItem", 4}});
+        QVERIFY(!QJsonDocument(both).toJson().contains("private"));
+        QCOMPARE(both["turns"].toArray().size(), 2);
+        const auto items = both["turns"].toArray().last().toObject()["items"].toArray();
+        QCOMPARE(items.size(), 3);
+        QVERIFY(items.at(1).toObject()["argumentsPreview"].toObject()["truncated"].toBool());
+        QCOMPARE(items.last().toObject()["output"].toObject()["text"].toString(), QString("long"));
+        QVERIFY(read({{"includeTurns", false}})["turns"].toArray().isEmpty());
+        QVERIFY(read({{"itemCursor", "other:u2:1"}}).contains("error"));
+        QVERIFY(read({{"turnLimit", 11}}).contains("error"));
+        QVERIFY(read({{"cursor", "missing"}}).contains("error"));
+        c.messages.last().text = QString(100000, QChar(0x4e00));
+        auto large = read({});
+        QVERIFY(QJsonDocument(large).toJson(QJsonDocument::Compact).size() <= 65536);
+        QVERIFY(large["turns"].toArray().first().toObject()["items"].toArray().last().toObject()["truncated"].toBool());
+        Conversation other;
+        other.id = "conv_2";
+        auto list = ThreadTools::execute({c, other}, "list_threads", {{"limit", 1}});
+        QCOMPARE(list["threads"].toArray().size(), 1);
+        QVERIFY(!QJsonDocument(list).toJson().contains("first question"));
+        list = ThreadTools::execute({c, other}, "list_threads", {{"cursor", list["page"].toObject()["nextCursor"]}});
+        QCOMPARE(list["threads"].toArray().first().toObject()["id"].toString(), other.id);
+    }
+
+    void threadToolDispatch()
+    {
+        ChatRequest request;
+        QVERIFY(localFunctionTools(request).isEmpty());
+        request.enableJavaScriptUse = true;
+        const auto responses = buildOpenaiResponsesPayload(request);
+        const auto chat = buildOpenaiChatPayload(request);
+        request.model = ModelCatalog::anthropicModel("fixture");
+        const auto anthropic = protocolAdapter(ApiProvider::AnthropicMessages).buildPayload(request);
+        for (const auto &body : {responses, chat, anthropic}) {
+            QCOMPARE(body.value("tools").toArray().size(), 1);
+            const auto payload = QJsonDocument(body).toJson();
+            QVERIFY(payload.contains("eval_javascript"));
+            QVERIFY(payload.contains("ALL_TOOLS"));
+            QVERIFY(!payload.contains("read_thread"));
+            QVERIFY(!payload.contains("list_threads"));
+        }
+        Conversation c;
+        c.id = "conv_123";
+        c.title = "Original";
+        ChatMessage prompt;
+        prompt.id = "user";
+        prompt.role = "user";
+        prompt.text = "earlier text";
+        c.messages.append(prompt);
+        for (const QString scenario : {"referenced", "allow", "deny", "cancel"}) {
+            ChatController controller(nullptr);
+            ChatControllerTestAccess::useProbeClient(controller);
+            ChatControllerTestAccess::setTurn(controller, request);
+            ChatControllerTestAccess::setConversations(controller, {c});
+            auto &model = ChatControllerTestAccess::messages(controller);
+            const bool referenced = scenario == "referenced";
+            prompt.text = referenced ? "In conversation conv_123, what did I say?" : "hello";
+            model.append(prompt);
+            QString code = R"(
+                const read = ALL_TOOLS.find(t => t.name === "read_thread");
+                if (!read.parameters.properties.itemLimit) throw new Error("Missing schema");
+                const id = "conv_" + (120 + 3);
+                const page = tools[read.name]({threadId: id});
+                print(page.error || page.turns[0].items[0].content[0].text);
+            )";
+            if (!referenced)
+                code.prepend("const rows = tools.list_threads().threads; print(rows[0].title);");
+            ChatResult result;
+            result.rawResponse = {{"stop_reason", "tool_use"}};
+            result.rawOutputItems = QJsonArray{QJsonObject{{"type", "tool_use"}, {"name", "eval_javascript"},
+                {"id", "script"}, {"input", QJsonObject{{"javascript_source_code", code}}}}};
+            QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::AnthropicMessages));
+            controller.resolveToolApproval(1, "yes");
+            if (!referenced) {
+                QTRY_COMPARE(model.rowCount(), 3);
+                QCOMPARE(model.messages().last().approval["tool"].toString(), QString("list_threads"));
+                controller.resolveToolApproval(2, "yes");
+                QTRY_COMPARE(model.rowCount(), 4);
+                QCOMPARE(model.messages().last().approval["threadId"].toString(), c.id);
+                if (scenario == "cancel") {
+                    controller.newChat();
+                    continue;
+                }
+                controller.resolveToolApproval(3, scenario == "allow" ? "yes" : "no");
+            }
+            const int outputRow = referenced ? 2 : 4;
+            QTRY_COMPARE(model.rowCount(), outputRow + 2);
+            const auto output = model.messages().at(outputRow).rawOutputItems.first().toObject();
+            QCOMPARE(output["type"].toString(), QString("tool_result"));
+            const auto content = output["content"].toString();
+            QCOMPARE(content.contains("earlier text"), scenario != "deny");
+            QCOMPARE(content.contains("Original"), !referenced);
+            QCOMPARE(content.contains("denied"), scenario == "deny");
+            QVERIFY(!content.contains("nextCursor"));
+        }
     }
 
     void anthropicSettingsDiscoveryOnSave()

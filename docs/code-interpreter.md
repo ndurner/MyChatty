@@ -9,6 +9,35 @@ operation already underway can finish, and completed writes remain on disk.
 Use `print(...)` or `console.log(...)` to return output. Use files to carry
 state between calls in the same conversation.
 
+## Saved conversations
+
+In Recents, right-click or long-press a chat and choose **Copy thread ID**.
+With Code Interpreter enabled, paste the ID into a follow-up question in another
+chat. The model can inspect `ALL_TOOLS` for names, descriptions and parameter
+schemas, then call functions synchronously through `tools`. Only the script's
+output goes back to the model. The saved conversations stay in the app.
+
+```js
+const page = tools.read_thread({threadId: "conv_...", turnLimit: 5});
+for (const turn of page.turns) {
+    for (const item of turn.items) {
+        if (item.type === "agentMessage") print(item.text);
+    }
+}
+```
+
+`tools.list_threads({})` returns metadata. Both functions accept a `cursor`
+from `page.nextCursor`. Reads default to the newest turn and its last 32
+items in chronological order. Pass a turn's `nextItemCursor` as `itemCursor`
+with the same thread ID to receive an older page of `items`. Tool outputs are
+optional. Each page has a 64 KiB budget.
+
+In **Always ask** and **Approve for me**, listing chats and reading IDs
+absent from user messages require separate confirmation. A grant lasts for
+the current script and listing grants no access to message bodies. **Approve
+always** allows both operations. Printed excerpts become part of the current
+chat and are sent to its provider.
+
 ## Conversation home
 
 The virtual home and working directory are both `/`. The script sees the same

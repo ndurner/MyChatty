@@ -1071,7 +1071,8 @@ bool ChatController::processToolBatch(ToolBatch batch, bool firstApproved)
                 dispatchScriptFetches();
             });
             connect(m_script.get(), &ScriptSession::completed, this, &ChatController::finishScript);
-            m_script->start(call.arguments.value("javascript_source_code").toString(), m_sharedFolders);
+            connect(m_script.get(), &ScriptSession::threadAccessRequested, this, &ChatController::requestThreadAccess);
+            m_script->start(call.arguments.value("javascript_source_code").toString(), m_sharedFolders, m_conversations);
             return true;
         }
         if (batch.provider == ApiProvider::AnthropicMessages && call.name == "web_search_exa") {
@@ -1124,6 +1125,8 @@ void ChatController::stopScript()
         session->cancel();
         session->deleteLater();
     }
+    m_threadAccess = {};
+    m_scriptGrants.clear();
     m_fetchQueue.clear();
     for (auto *reply : std::exchange(m_fetchReplies, {})) {
         reply->disconnect(this);
@@ -1132,11 +1135,36 @@ void ChatController::stopScript()
     }
 }
 
+void ChatController::requestThreadAccess(const QString &name, const QString &id)
+{
+    const bool read = name == "read_thread";
+    const auto &history = m_messages.messages();
+    const bool referenced = read && !id.isEmpty()
+        && std::any_of(history.cbegin(), history.cend(), [&](const ChatMessage &message) {
+            return message.isUser() && message.text.contains(id);
+        });
+    // Listing grants access to metadata only. Reading each other thread needs its own grant.
+    const QString grant = read ? id : QString();
+    if (referenced || m_approvalMode == "always" || m_scriptGrants.contains(grant)) {
+        m_script->resolveThreadAccess(true);
+        return;
+    }
+    m_threadAccess = {{"type", "tool_review"}, {"tool", name}, {"threadId", grant},
+        {"reason", read ? "Allow this script to read a saved conversation?"
+                        : "Allow this script to list saved conversations?"},
+        {"arguments", read ? name + " " + id : name}};
+    dispatchScriptFetches();
+}
+
 void ChatController::dispatchScriptFetches()
 {
     // Keep the exact request under review at the head, even if the user
     // switches modes. Previously granted origins can still run concurrently.
     const bool waiting = m_reviewReply || !m_pendingToolApproval.approvalId.isEmpty();
+    if (!waiting && !m_threadAccess.isEmpty()) {
+        showApproval(m_threadAccess);
+        return;
+    }
     if (m_fetchQueue.isEmpty())
         return;
     auto it = m_fetchQueue.begin();
@@ -1449,6 +1477,12 @@ void ChatController::removePendingAttachment(const QString &id)
     }
 }
 
+void ChatController::copyThreadId(const QString &id)
+{
+    QGuiApplication::clipboard()->setText(id);
+    setToast(QStringLiteral("Thread ID copied."));
+}
+
 void ChatController::copyMessage(int row)
 {
     if (row < 0 || row >= m_messages.messages().size()) {
@@ -1565,6 +1599,14 @@ void ChatController::resolveToolApproval(int row, const QString &decision)
     m_pendingToolApproval.approvalId.clear();
     if (normalized == "review")
         setApprovalMode("review");
+    if (approval.contains("threadId") && !m_threadAccess.isEmpty()) {
+        if (!denied)
+            m_scriptGrants.insert(m_threadAccess.value("threadId").toString());
+        m_threadAccess = {};
+        m_script->resolveThreadAccess(!denied);
+        dispatchScriptFetches();
+        return;
+    }
     if (normalized == "always") {
         m_conversationWebBrowserAlwaysApproved = true;
         persistCurrentConversation();

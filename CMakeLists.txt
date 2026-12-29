@@ -53,6 +53,8 @@ add_library(mychatty_core STATIC
     src/core/SpeechService.h
     src/core/ToolExecutor.cpp
     src/core/ToolExecutor.h
+    src/core/ThreadTools.cpp
+    src/core/ThreadTools.h
     src/core/ScriptSession.cpp
     src/core/ScriptSession.h
     src/core/WebPageText.cpp

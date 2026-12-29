@@ -78,6 +78,10 @@ Popup {
                 Menu {
                     id: exportMenu
                     MenuItem {
+                        text: "Copy thread ID"
+                        onTriggered: controller.copyThreadId(modelData.id)
+                    }
+                    MenuItem {
                         text: "Export"
                         onTriggered: {
                             exportMenu.close()
