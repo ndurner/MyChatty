@@ -16,7 +16,6 @@ struct Conversation {
     QString effort;
     QString baseEffort;
     QString reasoningMode = QStringLiteral("Standard");
-    bool webBrowserAlwaysApproved = false;
     QString systemPrompt;
     QDateTime createdAt;
     QDateTime updatedAt;

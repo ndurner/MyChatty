@@ -37,7 +37,7 @@ without duplicating request serialization or streaming parsing code.
 - Web search settings for provider-backed search and optional
   [Exa](https://exa.ai/) search.
 - Optional Code Interpreter plugin for local JavaScript evaluation.
-- Optional Web Browser plugin that opens approved web pages in a local Qt
+- Optional Web Browser plugin that opens web pages in a local Qt
   WebView, converts the rendered DOM to Markdown, caches line-range text slices,
   and can provide sequential screenshot tiles when enabled in Advanced Settings.
 - Local conversation persistence with a Recents sidebar.
@@ -213,11 +213,15 @@ result to the model. The optional Exa key goes only to Exa on this path.
 For **Claude Platform**, select **Approve for me** in the tool approvals menu
 to request server review on endpoints supporting
 the [dangerous tool use beta](https://claude.com/docs/third-party/claude-desktop/gateway-auto-mode).
+MyChatty advertises Code Interpreter as `mcp__mychatty__eval_javascript`
+on Claude Platform so AWS can return a safeguard verdict. The script still
+runs locally as `eval_javascript`. No MCP server is required.
 The server may send tool arguments and conversation context to a reviewer.
 MyChatty waits for the completed response and matches each proposed local
 call by ID. Flagged, missing, ambiguous or unavailable reviews require a
 one-time decision. Only explicitly unflagged, enabled calls are automatically
-approved. Network requests made by JavaScript still require separate permission.
+approved. Web Browser opens are exempt from approval. Running a script
+authorizes its HTTP(S) GETs and redirects without further review.
 **Always ask** uses the normal local prompts and **Approve always** skips them.
 Neither requests server review. New and reopened chats start in **Always ask**.
 Server-executed tools
@@ -245,7 +249,7 @@ The `+` attachment menu contains a Plugins section.
   runtime with a [Node-style filesystem](docs/code-interpreter.md). Each
   conversation starts with an empty home that persists on the first write.
   Scripts can process binary files with Buffer, construct URLs at runtime,
-  and retrieve multiple approved HTTP(S) resources with `Promise.all()`.
+  and retrieve multiple HTTP(S) resources with `Promise.all()`.
   JavaScript runs on a worker thread with no execution deadline. The Stop
   button interrupts the script and cancels outstanding downloads.
 - `Web Browser` advertises `open_web_page` and `read_web_page_text`. It opens
@@ -257,11 +261,9 @@ The `+` attachment menu contains a Plugins section.
   recommendation/feedback modules. It also applies Readability-style
   negative/positive semantic-name filtering with link-density tie-breaking.
   Tool results report the policy, converter version, and removed-node count. The
-  model can request later line ranges without reloading the page. A provenance
-  check allows exact URLs found in user messages or provider web-search results.
-  Model-constructed URLs pause
-  for inline Yes/No/Always approval before network access; Always applies to
-  that host for the current app session. A page with no extractable DOM and an
+  model can request later line ranges without reloading the page.
+  Enabled browsers open URLs without prompting or requesting a decision.
+  A page with no extractable DOM and an
   actual Markdown conversion failure have distinct error codes. The tool does
   not silently switch extraction methods.
 
@@ -393,9 +395,6 @@ data URL.
   `Not implemented`.
 - Attachment selection and export metadata exist, but provider-specific upload
   handling is still intentionally conservative.
-- Web Browser host-level Always approvals are session-only. User-provided URL
-  and provider web-search URL provenance are recognized locally; persistent
-  allow-list management is not implemented yet.
 - OpenAI text-to-speech is implemented for read-aloud; OpenRouter TTS is not.
 - The repository currently has no committed history in this checkout, so the
   Codex thread history is the best record of how the project was created.

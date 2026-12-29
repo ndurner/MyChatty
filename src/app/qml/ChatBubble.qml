@@ -427,16 +427,10 @@ Item {
                     Text {
                         width: parent.width
                         textFormat: Text.PlainText
-                        text: approvalBox.fetching
-                              ? (root.approval.status === "pending"
-                                 ? (root.approval.redirect ? "Allow JavaScript to follow this redirect?" : "Allow JavaScript to fetch this URL?")
-                                 : "JavaScript fetch " + root.approval.status)
-                              : approvalBox.reviewing
+                        text: approvalBox.reviewing
                               ? (root.approval.status === "pending" ? "Allow " + root.approval.tool + "?"
                                                                     : root.approval.tool + " " + root.approval.status)
-                              : root.approval.status === "pending"
-                              ? "Allow Web Browser to open this URL?"
-                              : "Web Browser access " + root.approval.status
+                              : (approvalBox.fetching ? "JavaScript fetch " : "Web Browser access ") + root.approval.status
                         color: "#4c3a00"
                         font.pixelSize: 15
                         font.weight: Font.DemiBold
@@ -469,19 +463,9 @@ Item {
                         font.pixelSize: 13
                     }
 
-                    Text {
-                        visible: approvalBox.fetching && root.approval.status === "pending"
-                        width: parent.width
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        text: approvalBox.fetching ? "Allow host covers all GET requests to " + root.approval.origin + " until you switch modes or leave this chat." : ""
-                        color: "#4c3a00"
-                        font.pixelSize: 13
-                    }
-
                     Flow {
                         width: parent.width
-                        visible: root.approval.status === "pending"
+                        visible: approvalBox.reviewing && root.approval.status === "pending"
                         spacing: 8
                         Button {
                             text: "Yes"
@@ -497,12 +481,6 @@ Item {
                             visible: controller.approvalMode !== "review"
                             text: "Yes, and approve for me"
                             onClicked: controller.resolveToolApproval(root.index, "review")
-                            background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
-                        }
-                        Button {
-                            visible: !approvalBox.reviewing
-                            text: approvalBox.fetching ? "Allow host" : "Allow browser for chat"
-                            onClicked: controller.resolveToolApproval(root.index, approvalBox.fetching ? "origin" : "always")
                             background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
                         }
                     }

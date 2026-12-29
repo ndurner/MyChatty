@@ -10,6 +10,9 @@
 namespace MyChatty {
 namespace {
 
+// Claude Platform on AWS returns safeguard verdicts for the MCP-style name.
+constexpr auto JavaScriptWireName = "mcp__mychatty__eval_javascript";
+
 QJsonObject binaryBlock(const QString &type, const QString &mime, const QByteArray &bytes)
 {
     return {{"type", type}, {"source", QJsonObject{
@@ -76,6 +79,14 @@ QJsonArray historyForMessages(const ChatRequest &request)
 
 } // namespace
 
+QString AnthropicMessagesProtocolAdapter::localToolName(const QJsonObject &block)
+{
+    const auto name = block.value("name").toString();
+    if (block.value("type") == "tool_use" && name == JavaScriptWireName)
+        return QStringLiteral("eval_javascript");
+    return name;
+}
+
 QJsonObject AnthropicMessagesProtocolAdapter::buildPayload(const ChatRequest &request) const
 {
     const int defaultBudget = request.model.maxOutputTokens > 0 ? request.model.maxOutputTokens : 8192;
@@ -92,6 +103,8 @@ QJsonObject AnthropicMessagesProtocolAdapter::buildPayload(const ChatRequest &re
 
     QJsonArray tools;
     for (auto tool : localFunctionTools(request)) {
+        if (tool.value("name") == "eval_javascript")
+            tool["name"] = JavaScriptWireName;
         tool.remove("type");
         tool["input_schema"] = tool.take("parameters");
         tools.append(tool);
@@ -123,7 +136,7 @@ QList<ToolCall> AnthropicMessagesProtocolAdapter::extractToolCalls(const ChatRes
         const auto block = value.toObject();
         if (block.value("type") != "tool_use")
             continue;
-        ToolCall call{block.value("id").toString(), block.value("name").toString(), block.value("input").toObject()};
+        ToolCall call{block.value("id").toString(), localToolName(block), block.value("input").toObject()};
         if (call.id.isEmpty() || ids.contains(call.id) || call.name.isEmpty() || !block.value("input").isObject())
             return {};
         ids.insert(call.id);
@@ -131,6 +144,7 @@ QList<ToolCall> AnthropicMessagesProtocolAdapter::extractToolCalls(const ChatRes
     }
 
     QJsonObject verdicts;
+    bool available = false;
     int matches = 0;
     for (const auto &value : result.rawResponse.value("safeguard_results").toArray()) {
         const auto review = value.toObject();
@@ -138,7 +152,8 @@ QList<ToolCall> AnthropicMessagesProtocolAdapter::extractToolCalls(const ChatRes
             continue;
         ++matches;
         const auto status = review.value("status").toObject();
-        if (status.value("type") == "available")
+        available = status.value("type") == "available";
+        if (available)
             verdicts = status.value("tool_uses").toObject();
     }
     const bool complete = matches == 1 && verdicts.size() == ids.size()
@@ -150,7 +165,9 @@ QList<ToolCall> AnthropicMessagesProtocolAdapter::extractToolCalls(const ChatRes
             call.serverVerdict = ToolCall::Verdict::NotFlagged;
             continue;
         }
-        call.reviewReason = QStringLiteral("No matching safety verdict. Review this action before running it.");
+        call.reviewReason = matches == 1 && available && verdicts.isEmpty()
+            ? QStringLiteral("Claude returned no safety verdicts. Review this action before running it.")
+            : QStringLiteral("No matching safety verdict. Review this action before running it.");
         if (evaluated && verdict.value("outcome") == "flagged") {
             call.serverVerdict = ToolCall::Verdict::Flagged;
             call.reviewReason = QStringLiteral("Flagged by server review. ") + verdict.value("explanation").toString();

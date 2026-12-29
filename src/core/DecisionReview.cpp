@@ -1,5 +1,7 @@
 #include "DecisionReview.h"
 
+#include "ApiProtocolAdapter.h"
+
 #include <QHash>
 #include <QJsonDocument>
 
@@ -40,7 +42,7 @@ static QJsonArray history(const QList<ChatMessage> &messages, const QJsonArray &
                         QJsonDocument::fromJson(fn.value("arguments").toString().toUtf8())
                             .object().value("javascript_source_code").toString());
             }
-            if (item.value("name") == "eval_javascript") {
+            if (AnthropicMessagesProtocolAdapter::localToolName(item) == "eval_javascript") {
                 if (item.value("type") == "function_call")
                     scripts.insert(item.value("call_id").toString(),
                         QJsonDocument::fromJson(item.value("arguments").toString().toUtf8())
