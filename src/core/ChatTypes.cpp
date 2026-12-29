@@ -323,7 +323,7 @@ static QJsonObject evalJavaScriptTool(bool hasSharedFolders)
     };
     if (hasSharedFolders)
         tool["description"] = tool.value("description").toString()
-            + " Shared folders are available under /mnt.";
+            + " Shared folders are available under /mnt read/write.";
     return tool;
 }
 

@@ -1969,7 +1969,7 @@ private slots:
         QVERIFY(!tools.first().toObject().value("description").toString().contains("/mnt"));
         request.hasSharedFolders = true;
         const auto mountedTools = buildOpenaiResponsesPayload(request).value("tools").toArray();
-        QVERIFY(mountedTools.first().toObject().value("description").toString().contains("/mnt"));
+        QVERIFY(mountedTools.first().toObject().value("description").toString().contains("/mnt read/write"));
 
         request.enableWebBrowser = true;
         request.enablePageScreenshots = true;
