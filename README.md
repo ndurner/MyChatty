@@ -250,6 +250,10 @@ The `+` attachment menu contains a Plugins section.
   conversation starts with an empty home that persists on the first write.
   Scripts can process binary files with Buffer, construct URLs at runtime,
   and retrieve multiple HTTP(S) resources with `Promise.all()`.
+  Use `emitImage(buffer)` to return PNG or JPEG images to vision models.
+  On Windows, [COM automation](docs/code-interpreter.md#windows-automation)
+  through `com.open()` gives approved scripts your Windows permissions,
+  including access to programs, unshared files and email.
   JavaScript runs on a worker thread with no execution deadline. The Stop
   button interrupts the script and cancels outstanding downloads.
 - `Web Browser` advertises `open_web_page` and `read_web_page_text`. It opens

@@ -95,7 +95,7 @@ static QJsonObject runScript(const QString &id, const QString &source, const QVa
             session.resume(request.id, response, response.isEmpty() ? "No fixture" : "");
     });
     session.start(source, folders);
-    if (!completed.wait(5000))
+    if (!completed.wait(qEnvironmentVariableIsSet("MYCHATTY_WORD_SMOKE") ? 60000 : 5000))
         return {{"error", "Test did not receive a result"}};
     return completed.first().first().toJsonObject();
 }
@@ -2375,6 +2375,111 @@ private slots:
         QCOMPARE(network->requests.last().url().path(), "/data");
         QVERIFY(QJsonDocument(messages.first().rawOutputItems).toJson().contains("promise rejected"));
     }
+
+    void javaScriptImageOutput()
+    {
+        const auto output = runScript(newId("images"), R"JS(
+            const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+            print("pages");
+            emitImage(png);
+            emitImage(png);
+        )JS");
+        QVERIFY2(output["success"].toBool(), qPrintable(output["error"].toString()));
+        QCOMPARE(output["images"].toArray().size(), 2);
+        for (auto provider : {ApiProvider::OpenAIResponses, ApiProvider::OpenRouterChat, ApiProvider::AnthropicMessages}) {
+            const auto &adapter = protocolAdapter(provider);
+            const auto item = adapter.serializeToolOutput("js", output);
+            const auto parts = item[provider == ApiProvider::OpenAIResponses ? "output" : "content"].toArray();
+            QCOMPARE(parts.size(), 3);
+            QVERIFY(parts.first().toObject()["text"].toString().contains("pages"));
+            QVERIFY(!parts.first().toObject()["text"].toString().contains("iVBOR"));
+            QVERIFY(QJsonDocument(parts.last().toObject()).toJson().contains("iVBOR"));
+            if (provider == ApiProvider::OpenRouterChat) {
+                ChatRequest request;
+                ChatMessage tool;
+                tool.role = "assistant";
+                tool.rawOutputItems = {item, adapter.serializeToolOutput("other", {{"success",true}})};
+                request.history = {tool};
+                const auto messages = adapter.buildPayload(request)["messages"].toArray();
+                QCOMPARE(messages.last().toObject()["role"].toString(), QString("user"));
+                QCOMPARE(messages.last().toObject()["content"].toArray().size(), 3);
+                QCOMPARE(messages.at(messages.size()-2).toObject()["tool_call_id"].toString(), QString("other"));
+            }
+        }
+        QVERIFY(!runScript(newId("bad"), "emitImage(Buffer.from('not an image'))")["success"].toBool());
+    }
+
+    void javaScriptPreservesDiagnostics()
+    {
+        for (const auto &code : {"throw new Error('test failure')", "Promise.reject('test failure')"}) {
+            const auto output = runScript(newId("diagnostics"), QString("globalThis.print('before'); ") + code);
+            QVERIFY(!output["success"].toBool());
+            QVERIFY(output["error"].toString().contains("test failure"));
+            QCOMPARE(output["prints"].toString(), QString("before\n"));
+        }
+    }
+
+#ifdef Q_OS_WIN
+    void javaScriptWindowsAutomation()
+    {
+        const auto result = runScript(newId("com"), R"JS(
+            const dict = com.open('Scripting.Dictionary');
+            dict.call("Add","key",42);
+            print(dict.get("Count"),dict.get("Item","key"));
+            dict.set("Item","key","draft");
+            print(dict.get("Item","key"));
+            const nested = com.open("Scripting.Dictionary");
+            nested.call("Add",["nested",false]);
+            dict.call("Add","object",nested);
+            print(dict.get("Item","object").get("Item","nested"));
+            try { dict.get("NoSuchMember"); } catch (e) { print(e.message.includes("NoSuchMember")); }
+            dict.release();
+            dict.get("Count");
+        )JS");
+        QVERIFY(!result["success"].toBool());
+        QVERIFY2(result["error"].toString().contains("released"), qPrintable(result["error"].toString()));
+        QCOMPARE(result["prints"].toString(), QString("1 42\ndraft\nfalse\ntrue\n"));
+    }
+
+    void manualWordSmoke()
+    {
+        if (!qEnvironmentVariableIsSet("MYCHATTY_WORD_SMOKE"))
+            QSKIP("Manual smoke test");
+        const auto file = QDir::temp().filePath("MyChatty-Hello.docx");
+        QVERIFY2(!QFile::exists(file), "Refusing to overwrite an existing MyChatty-Hello.docx");
+        const auto output = runScript(newId("word"), R"JS(
+            const filename = com.tempDir + "\\MyChatty-Hello.docx";
+            const word = com.open('Word.Application');
+            try {
+                const docs = word.get('Documents');
+                const doc = docs.call('Add');
+                try {
+                    doc.get('Content').set('Text', 'Greeting\rHello world!');
+                    doc.get('Paragraphs').call('Item',1).get('Range').set('Style',-2);
+                    doc.call('SaveAs2', filename, 16);
+                    print("Saved", filename);
+                } finally { doc.call('Close',0); }
+                const saved = docs.call('Open', filename, false, true, false);
+                try {
+                    print(saved.get('Content').get('Text').trim());
+                    const style = saved.get('Paragraphs').call('Item',1).get('Range').get('Style');
+                    if (style.get('NameLocal') !== saved.get('Styles').call('Item',-2).get('NameLocal'))
+                        throw new Error('Missing Heading 1');
+                    saved.call('Repaginate');
+                    const win = saved.get('ActiveWindow');
+                    win.get('View').set('Type',3);
+                    const pages = win.get('ActivePane').get('Pages');
+                    print(pages.get('Count'));
+                    emitImage(pages.call('Item',1).getImage('EnhMetaFileBits'));
+                } finally { saved.call('Close',0); }
+            } finally { word.call('Quit',0); }
+        )JS");
+        QVERIFY2(output["success"].toBool(), qPrintable(QString::fromUtf8(QJsonDocument(output).toJson())));
+        QVERIFY(QFile::exists(file));
+        QCOMPARE(output["images"].toArray().size(), 1);
+        QVERIFY(output["prints"].toString().endsWith("Greeting\rHello world!\n1\n"));
+    }
+#endif
 
     void javaScriptLongComputationKeepsEventLoopResponsive()
     {

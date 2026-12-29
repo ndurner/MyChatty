@@ -32,8 +32,26 @@ QString imageDataUrl(const QString &path, const QString &mimeType)
         .arg(type, QString::fromLatin1(bytes.toBase64()));
 }
 
+QJsonValue scriptImages(QJsonObject output, bool responses)
+{
+    const auto images = output.take("images").toArray();
+    const auto text = QString::fromUtf8(QJsonDocument(output).toJson(QJsonDocument::Compact));
+    QJsonArray parts{QJsonObject{{"type", responses ? "input_text" : "text"}, {"text", text}}};
+    for (const auto &entry : images) {
+        const auto image = entry.toObject();
+        const auto url = "data:" + image.value("mime").toString() + ";base64," + image.value("data").toString();
+        if (responses)
+            parts.append(QJsonObject{{"type", "input_image"}, {"image_url", url}, {"detail", "high"}});
+        else
+            parts.append(QJsonObject{{"type", "image_url"}, {"image_url", QJsonObject{{"url", url}}}});
+    }
+    return parts;
+}
+
 QJsonValue responsesFunctionOutput(const QJsonObject &output)
 {
+    if (output.value("images").isArray())
+        return scriptImages(output, true);
     const QString imagePath = output.value(QStringLiteral("image_path")).toString();
     if (imagePath.isEmpty()) {
         return QString::fromUtf8(QJsonDocument(output).toJson(QJsonDocument::Compact));
@@ -64,6 +82,8 @@ QJsonValue responsesFunctionOutput(const QJsonObject &output)
 
 QJsonValue chatToolOutput(const QJsonObject &output)
 {
+    if (output.value("images").isArray())
+        return scriptImages(output, false);
     const QString imagePath = output.value(QStringLiteral("image_path")).toString();
     if (imagePath.isEmpty()) {
         return QString::fromUtf8(QJsonDocument(output).toJson(QJsonDocument::Compact));

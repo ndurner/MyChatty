@@ -1007,8 +1007,13 @@ void ChatController::finishScript(const QJsonObject &output)
     // Promise.all can reject while a sibling is awaiting data.
     auto pending = std::exchange(m_pendingToolApproval, {});
     stopScript();
+    auto result = output;
+    if (!m_turnRequest.model.supportsImages && result.contains("images")) {
+        result.remove("images");
+        result["warning"] = "Images omitted because this model does not support image input.";
+    }
     pending.batch.completedOutputs.append(protocolAdapter(pending.batch.provider)
-        .serializeToolOutput(pending.call.id, output));
+        .serializeToolOutput(pending.call.id, result));
     processToolBatch(std::move(pending.batch));
 }
 
@@ -1070,7 +1075,15 @@ void ChatController::requestToolApproval(ToolBatch batch, const ToolCall &call)
     const bool script = call.name == "eval_javascript";
     const QString action = script ? call.arguments.value("javascript_source_code").toString()
         : call.name + " " + QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact));
-    reviewApproval({{"type", "tool_review"}, {"tool", call.name}, {"reason", call.reviewReason},
+    QString reason = call.reviewReason;
+#ifdef Q_OS_WIN
+    if (script) {
+        if (!reason.isEmpty())
+            reason += "\n";
+        reason += "Windows COM is available. Scripts can run programs, access unshared files and send mail.";
+    }
+#endif
+    reviewApproval({{"type", "tool_review"}, {"tool", call.name}, {"reason", reason},
                     {"arguments", action}}, action, !call.reviewReason.isEmpty());
 }
 

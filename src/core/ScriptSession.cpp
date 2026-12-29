@@ -1,6 +1,12 @@
 #include "ScriptSession.h"
 #include "ConversationFileStore.h"
 #include "ThreadTools.h"
+#ifdef Q_OS_WIN
+#include "ComTools.h"
+#include <QDir>
+#endif
+#include <QBuffer>
+#include <QImageReader>
 
 #include <QEventLoop>
 #include <QFile>
@@ -26,6 +32,40 @@ class ScriptHost : public QObject {
     Q_OBJECT
 public:
     std::function<QJsonObject(const QString &, const QJsonObject &)> execute;
+#ifdef Q_OS_WIN
+    std::function<QJsonObject(const QString &, const QJsonObject &)> automate;
+    Q_INVOKABLE QString comRequest(const QString &action, const QString &json) const
+    {
+        const auto result = automate(action, QJsonDocument::fromJson(json.toUtf8()).object());
+        return QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact));
+    }
+
+    Q_INVOKABLE QString tempDirectory() const { return QDir::toNativeSeparators(QDir::tempPath()); }
+#endif
+    QJsonArray images;
+    qsizetype imageBytes = 0;
+
+    Q_INVOKABLE QString emitImage(const QByteArray &bytes)
+    {
+        if (images.size() >= 4 || bytes.size() > 8 * 1024 * 1024 - imageBytes)
+            return "Image output exceeds 4 images or 8 MiB";
+        const auto format = bytes.startsWith("\x89PNG\r\n\x1a\n") ? "png"
+            : bytes.startsWith("\xff\xd8\xff") ? "jpeg" : "";
+        if (!*format)
+            return "Expected PNG or JPEG bytes";
+        QBuffer buffer;
+        buffer.setData(bytes);
+        buffer.open(QIODevice::ReadOnly);
+        QImageReader reader(&buffer, format);
+        reader.setAutoDetectImageFormat(false);
+        const auto size = reader.size();
+        if (size.isEmpty() || qint64(size.width()) * size.height() > 16000000 || reader.read().isNull())
+            return "Invalid image or more than 16 megapixels";
+        imageBytes += bytes.size();
+        images.append(QJsonObject{{"mime", QString("image/") + format},
+                                  {"data", QString::fromLatin1(bytes.toBase64())}});
+        return {};
+    }
 
     Q_INVOKABLE QString toolCatalog() const
     {
@@ -178,7 +218,21 @@ private:
         if (!bootstrap.open(QIODevice::ReadOnly))
             return failure("Cannot load JavaScript environment");
 
+        ConversationFileStore fs(conversationId);
+        fs.setSharedFolders(sharedFolders);
+#ifdef Q_OS_WIN
+        std::unique_ptr<ComTools> com;
+#endif
         ScriptHost host;
+#ifdef Q_OS_WIN
+        host.automate = [&](const QString &name, const QJsonObject &args) {
+            if (engine.isInterrupted())
+                return failure("JavaScript cancelled");
+            if (!com)
+                com = std::make_unique<ComTools>(fs);
+            return com->execute(name, args);
+        };
+#endif
         if (!threads.isEmpty()) {
             host.execute = [this](const QString &name, const QJsonObject &args) {
                 const auto id = args.value("threadId").toString();
@@ -197,8 +251,6 @@ private:
                 return ThreadTools::execute(threads, name, args);
             };
         }
-        ConversationFileStore fs(conversationId);
-        fs.setSharedFolders(sharedFolders);
         QJSEngine::setObjectOwnership(&host, QJSEngine::CppOwnership);
         QJSEngine::setObjectOwnership(&fs, QJSEngine::CppOwnership);
         auto initialize = engine.evaluate(QString::fromUtf8(bootstrap.readAll()), bootstrap.fileName());
@@ -208,9 +260,16 @@ private:
         if (!observe.isCallable())
             return failure(observe.toString());
 
+        auto scriptError = [&host](const QString &message) {
+            auto output = failure(message);
+            const auto prints = host.output();
+            if (!prints.isEmpty())
+                output["prints"] = prints;
+            return output;
+        };
         QJSValue result = engine.evaluate(source, "model-tool.js");
         if (result.isError())
-            return failure(QStringLiteral("%1:%2: %3").arg(result.property("fileName").toString())
+            return scriptError(QStringLiteral("%1:%2: %3").arg(result.property("fileName").toString())
                 .arg(result.property("lineNumber").toInt()).arg(result.toString()));
 
         const bool promise = result.isObject() && result.property("then").isCallable();
@@ -226,13 +285,13 @@ private:
                 return {};
             if (promise && outcome.property("done").toBool()) {
                 if (outcome.property("failed").toBool())
-                    return failure("JavaScript promise rejected: " + outcome.property("error").toString());
+                    return scriptError("JavaScript promise rejected: " + outcome.property("error").toString());
                 result = outcome.property("value");
                 break;
             }
             if (host.callbacks.isEmpty()) {
                 if (promise)
-                    return failure("JavaScript promise did not settle");
+                    return scriptError("JavaScript promise did not settle");
                 break;
             }
 
@@ -250,12 +309,15 @@ private:
             auto callback = host.callbacks.take(reply.id);
             const auto returned = callback.call({engine.toScriptValue(reply.data), QJSValue(reply.error)});
             if (returned.isError())
-                return failure(returned.toString());
+                return scriptError(returned.toString());
         }
         QString prints = host.output();
         if (prints.isEmpty() && !result.isUndefined())
             prints = result.toString() + "\n";
-        return {{"success", true}, {"prints", prints}};
+        QJsonObject output{{"success", true}, {"prints", prints}};
+        if (!host.images.isEmpty())
+            output["images"] = host.images;
+        return output;
     }
 };
 

@@ -179,6 +179,7 @@ QList<ToolCall> AnthropicMessagesProtocolAdapter::extractToolCalls(const ChatRes
 QJsonObject AnthropicMessagesProtocolAdapter::serializeToolOutput(const QString &callId, const QJsonObject &output) const
 {
     auto data = output;
+    const auto images = data.take("images").toArray();
     const QString path = data.take("image_path").toString();
     const QString mime = data.take("image_mime_type").toString("image/png");
     data.remove("image_detail");
@@ -186,7 +187,15 @@ QJsonObject AnthropicMessagesProtocolAdapter::serializeToolOutput(const QString 
     QJsonObject result{{"type", "tool_result"}, {"tool_use_id", callId}, {"content", text}};
     if (!output.value("success").toBool(true))
         result["is_error"] = true;
-    if (!path.isEmpty()) {
+    if (!images.isEmpty()) {
+        QJsonArray blocks{QJsonObject{{"type", "text"}, {"text", text}}};
+        for (const auto &entry : images) {
+            const auto image = entry.toObject();
+            blocks.append(QJsonObject{{"type", "image"}, {"source", QJsonObject{
+                {"type", "base64"}, {"media_type", image.value("mime")}, {"data", image.value("data")}}}});
+        }
+        result["content"] = blocks;
+    } else if (!path.isEmpty()) {
         QFile image(path);
         if (image.open(QIODevice::ReadOnly)) {
             result["content"] = QJsonArray{QJsonObject{{"type", "text"}, {"text", text}},

@@ -9,6 +9,72 @@ operation already underway can finish, and completed writes remain on disk.
 Use `print(...)` or `console.log(...)` to return output. Use files to carry
 state between calls in the same conversation.
 
+## Visual results
+
+Use `emitImage(fs.readFileSync("page.png"))` to send PNG or JPEG bytes to a
+vision model. A successful script can return up to four images, each at most
+16 megapixels, totaling at most 8 MiB. Printed text comes first, then images
+in emission order. Images become part of saved provider history. Text-only
+models get a warning instead. Printing base64 sends text and wastes tokens.
+
+## Windows Automation
+
+Windows scripts can use `com.open(progid)` directly. The installed application
+must support COM Automation (IDispatch). No Python process or MCP server is
+required. Each script starts fresh, including `globalThis` and COM objects.
+If a script throws, earlier printed output accompanies the error.
+
+**Approving a script allows desktop automation with your Windows account.**
+COM can launch programs, access files beyond shared folders and send mail.
+The normal script approval mode applies, including automatic decisions and
+**Approve always**. Review the whole script and treat mail and document
+contents as untrusted. Stop cannot undo actions or interrupt a native call
+already in progress.
+
+Use `.get(property)`, `.call(method, ...args)` and `.set(property, value)`.
+Each returns the scalar, Buffer or wrapped COM object directly. Failures
+throw JavaScript exceptions. For indexed properties, put the index before
+the value, as in `dict.set("Item", "key", "draft")`.
+
+```js
+const outlook = com.open("Outlook.Application");
+const inbox = outlook.call("GetNamespace", "MAPI").call("GetDefaultFolder", 6);
+print(inbox.get("UnReadItemCount"));
+```
+
+Use `com.open(progid, {active:true})` to attach to a running instance.
+Even a regular open can reuse an existing session. Close only documents
+you opened and never quit a shared application. All object references are
+released at script end. Use `.release()` to drop an individual reference early.
+
+Pass scalar values, other COM objects or `com.missing` for optional arguments.
+Dates are OLE day numbers. Named parameters and by-reference outputs are
+unsupported. Native Windows paths work directly, including files under
+`com.tempDir`. Use `com.path("/uploads/rfp.docx")` for a virtual input or
+`com.path("/draft.docx", true)` for a virtual output. Work on copies.
+
+For example, in a private Word instance, create a draft, apply a built-in
+heading style independent of the Office language, and inspect its first page.
+Choose a fresh output name to avoid overwrite prompts.
+
+```js
+const word = com.open("Word.Application");
+try {
+    const doc = word.get("Documents").call("Add");
+    try {
+        doc.get("Content").set("Text", "Greeting\rHello world!");
+        doc.get("Paragraphs").call("Item", 1).get("Range").set("Style", -2);
+        doc.call("SaveAs2", com.tempDir + "\\MyChatty-Hello.docx", 16);
+        doc.call("Repaginate");
+        const win = doc.get("ActiveWindow");
+        win.get("View").set("Type", 3);
+        const pages = win.get("ActivePane").get("Pages");
+        print("Page count", pages.get("Count"));
+        emitImage(pages.call("Item", 1).getImage("EnhMetaFileBits"));
+    } finally { doc.call("Close", 0); }
+} finally { word.call("Quit", 0); }
+```
+
 ## Saved conversations
 
 In Recents, right-click or long-press a chat and choose **Copy thread ID**.

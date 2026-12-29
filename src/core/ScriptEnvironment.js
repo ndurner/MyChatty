@@ -1,6 +1,8 @@
 // Installed once per evaluation. Keep the native QObject wrappers private.
 (function (global, host, store) {
     "use strict";
+    if (typeof global.globalThis === "undefined")
+        Object.defineProperty(global, "globalThis", {value: global, configurable: true, writable: true});
     const home = "/";
     function print(...values) {
         host.print(values.map(value => typeof value === "string" ? value : JSON.stringify(value)).join(" "));
@@ -183,6 +185,63 @@
             if (!accepted) reject(new TypeError("Expected an HTTP(S) URL without credentials"));
         });
     };
+    if (typeof host.comRequest === "function") {
+        // Keep native identities private. An object returned by a property or
+        // method behaves exactly like one returned by com.open().
+        const ids = new WeakMap();
+        const missing = Object.freeze({});
+        function idOf(object) {
+            if (!ids.has(object)) throw new Error("COM object was released");
+            return ids.get(object);
+        }
+        function argument(value, index) {
+            if (value === missing || value === undefined) return {missing: true};
+            if (value instanceof ComObject) return {handle: idOf(value)};
+            if (value === null || typeof value === "boolean" || typeof value === "string" ||
+                Number.isFinite(value)) return value;
+            if (value && typeof value.path === "string")
+                return {path: value.path, write: value.write === true};
+            throw new TypeError("Unsupported COM argument " + (index + 1) +
+                                ". Pass a scalar, COM object, com.path(...) or com.missing");
+        }
+        function request(action, params) {
+            const result = JSON.parse(host.comRequest(action, JSON.stringify(params)));
+            if (!result.success)
+                throw new Error("COM " + (params.op || action) + " " +
+                                (params.member || params.progid || "") + ": " + result.error);
+            if (result.handle !== undefined) return new ComObject(result.handle);
+            if (result.base64 !== undefined) return Buffer.from(result.base64, "base64");
+            return result.value;
+        }
+        function invoke(object, op, member, args, renderEmf = false) {
+            if (typeof member !== "string" || !member || member.indexOf(".") !== -1)
+                throw new TypeError("Use one COM member at a time, e.g. app.get('Documents').call('Add')");
+            if (args.length === 1 && Array.isArray(args[0])) args = args[0];
+            return request("invoke", {handle: idOf(object), op, member, args: args.map(argument), renderEmf});
+        }
+        class ComObject {
+            get(member, ...args) { return invoke(this, "get", member, args); }
+            call(member, ...args) { return invoke(this, "call", member, args); }
+            set(member, ...args) { return invoke(this, "set", member, args); }
+            getImage(member) { return invoke(this, "get", member, [], true); }
+            release() {
+                request("release", {handle: idOf(this)});
+                ids.delete(this);
+            }
+            constructor(id) {
+                ids.set(this, id);
+                Object.freeze(this);
+            }
+        }
+        global.com = Object.freeze({
+            open(progid, options = {}) {
+                return request("open", {progid, active: options.active === true});
+            },
+            path(path, write = false) { return {path, write}; },
+            tempDir: host.tempDirectory(),
+            missing
+        });
+    }
     const catalog = JSON.parse(host.toolCatalog());
     const tools = Object.create(null);
     for (const entry of catalog) {
@@ -195,6 +254,10 @@
     global.ALL_TOOLS = Object.freeze(catalog);
     global.tools = Object.freeze(tools);
     global.print = print;
+    global.emitImage = function (data) {
+        const error = host.emitImage(bytes(data));
+        if (error) throw new Error(error);
+    };
     global.console = Object.freeze({ log: print });
     global.fs = fs;
     global.process = Object.freeze({ env: Object.freeze({ HOME: home }), cwd: () => home });

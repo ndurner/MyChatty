@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(MyChatty VERSION 0.1.0 LANGUAGES CXX)
+project(MyChatty VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,6 +62,10 @@ add_library(mychatty_core STATIC
 )
 target_include_directories(mychatty_core PUBLIC src/core)
 target_link_libraries(mychatty_core PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::WebSockets Qt6::WebView)
+if(WIN32)
+    target_sources(mychatty_core PRIVATE src/core/ComTools.cpp src/core/ComTools.h)
+    target_link_libraries(mychatty_core PRIVATE ole32 oleaut32 gdi32)
+endif()
 
 qt_add_resources(mychatty_core "script_environment"
     PREFIX "/"

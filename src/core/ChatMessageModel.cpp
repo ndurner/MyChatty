@@ -149,7 +149,15 @@ QVariantList toolCallsForMessage(const QList<ChatMessage> &messages, int row)
 
         if (isToolOutputItem(item)) {
             const QString callId = item.value("call_id").toString(item.value("tool_call_id").toString(item.value("tool_use_id").toString()));
-            const QString output = compactJson(item.value("output").isUndefined() ? item.value("content") : item.value("output"));
+            const auto content = item.contains("output") ? item.value("output") : item.value("content");
+            auto parts = content.toArray();
+            // Keep the full image in provider history, out of the text inspector.
+            for (qsizetype i = 0; i < parts.size(); ++i) {
+                const auto type = parts.at(i).toObject().value("type").toString();
+                if (type == "image" || type == "input_image" || type == "image_url")
+                    parts[i] = QJsonObject{{"type", type}, {"text", "[image]"}};
+            }
+            const QString output = compactJson(content.isArray() ? QJsonValue(parts) : content);
             if (!callId.isEmpty() && rowForCallId.contains(callId)) {
                 QVariantMap row = rows.at(rowForCallId.value(callId)).toMap();
                 row["output"] = output;

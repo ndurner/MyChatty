@@ -34,6 +34,7 @@ public:
     Q_INVOKABLE bool remove(const QString &path);
 
 private:
+    friend class ComTools;
     enum class Access { Read, Write, Import };
     QString resolvePath(const QString &path, Access access = Access::Read, bool createParents = false,
                         bool *mountDirectory = nullptr) const;
