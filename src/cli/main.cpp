@@ -102,11 +102,13 @@ int main(int argc, char *argv[])
     QCoreApplication app(argc, argv);
     QCoreApplication::setOrganizationName("NilsDurner");
     QCoreApplication::setApplicationName("MyChattyCLI");
+    QCoreApplication::setApplicationVersion(MYCHATTY_VERSION);
     qRegisterMetaType<MyChatty::ChatResult>("MyChatty::ChatResult");
 
     QCommandLineParser parser;
     parser.setApplicationDescription("Run MyChatty provider calls through the shared app code.");
     parser.addHelpOption();
+    parser.addVersionOption();
     parser.addOptions({
         {{"p", "provider"}, "Provider: openai, openrouter, nvidia, or anthropic.", "provider", "openai"},
         {"base-url", "Claude Platform base URL (optionally ending in /v1).", "url"},

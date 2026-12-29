@@ -129,6 +129,17 @@ qt_add_executable(mychatty-cli
 set_target_properties(mychatty-cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 target_link_libraries(mychatty-cli PRIVATE mychatty_core)
 
+foreach(app IN ITEMS MyChatty mychatty-cli)
+    target_compile_definitions(${app} PRIVATE MYCHATTY_VERSION="${PROJECT_VERSION}")
+    if(WIN32)
+        configure_file(src/app/version.rc.in "${app}.rc" @ONLY)
+        target_sources(${app} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${app}.rc")
+    endif()
+endforeach()
+if(WIN32)
+    set_target_properties(MyChatty PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+
 enable_testing()
 qt_add_executable(mychatty_core_tests
     tests/test_core.cpp

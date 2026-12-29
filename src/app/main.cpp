@@ -15,6 +15,7 @@ int main(int argc, char *argv[])
     QGuiApplication app(argc, argv);
     QCoreApplication::setOrganizationName("NilsDurner");
     QCoreApplication::setApplicationName("MyChatty");
+    QCoreApplication::setApplicationVersion(MYCHATTY_VERSION);
     QQuickStyle::setStyle("Basic");
 
     qRegisterMetaType<MyChatty::ChatResult>("MyChatty::ChatResult");

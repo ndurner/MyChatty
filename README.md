@@ -102,6 +102,25 @@ run the QML load verifier against the active app bundle. It launches through
 macOS LaunchServices, avoiding an AppKit startup failure that can occur when a
 GUI process is spawned directly from Codex.
 
+### Windows x64 ZIP
+
+Use an x64 Visual Studio 2022 developer prompt with PowerShell 7, CMake
+and Ninja on PATH. Install the MSVC x64 Qt kit with the modules listed above.
+Run from the repository root.
+
+```powershell
+pwsh -NoProfile -File scripts/package-windows.ps1 -Qt C:\Qt\6.12.0\msvc2022_64
+```
+
+The script builds Release, deploys Qt and the app-local
+MSVC runtime, then checks the CLI version and loads QML from the extracted
+archive offline. Find the ZIP and SHA-256 file in `build/dist`. Bump the
+three-part project version in `CMakeLists.txt` before a new release.
+Target Windows 11 x64 with its built-in Evergreen WebView2 and Universal CRT.
+The ZIP includes the Qt WebView2 plugin and Visual C++ runtime DLLs.
+Before public distribution, review third-party redistribution terms,
+provide corresponding Qt sources as applicable and consider code signing.
+
 ## Run
 
 For the default local build:
