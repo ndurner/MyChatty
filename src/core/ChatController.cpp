@@ -1554,6 +1554,26 @@ void ChatController::clearSharedFolders()
     emit sharedFoldersChanged();
 }
 
+void ChatController::startTemporaryChat()
+{
+    if (m_temporaryChat || busy() || m_messages.rowCount() || !m_currentConversationId.isEmpty())
+        return;
+    m_temporaryChat = true;
+    emit temporaryChatChanged();
+}
+
+void ChatController::leaveTemporaryChat()
+{
+    if (!m_pendingAttachments.isEmpty()) {
+        m_pendingAttachments.clear();
+        emit pendingAttachmentsChanged();
+    }
+    if (!m_temporaryChat)
+        return;
+    m_temporaryChat = false;
+    emit temporaryChatChanged();
+}
+
 void ChatController::newChat()
 {
     if (m_client || m_exaSearch || m_connectorPending || m_script || m_reviewReply) {
@@ -1571,8 +1591,7 @@ void ChatController::newChat()
     setApprovalMode("ask");
     m_conversationSystemPrompt.clear();
     m_messages.clear();
-    m_pendingAttachments.clear();
-    emit pendingAttachmentsChanged();
+    leaveTemporaryChat();
 }
 
 void ChatController::loadConversation(const QString &id)
@@ -1587,6 +1606,7 @@ void ChatController::loadConversation(const QString &id)
             m_queuedUserPrompts.clear();
             m_pendingSteeringPrompts.clear();
             emit queuedPromptsChanged();
+            leaveTemporaryChat();
             m_currentConversationId = conversation.id;
             clearSharedFolders();
             setApprovalMode("ask");
@@ -1757,6 +1777,7 @@ void ChatController::clearToast()
 
 void ChatController::loadDemoConversation()
 {
+    leaveTemporaryChat();
     if (m_client || m_exaSearch || m_connectorPending || m_script || m_reviewReply) {
         retireClient();
     }
@@ -1814,7 +1835,7 @@ void ChatController::setToast(const QString &message)
 
 void ChatController::persistCurrentConversation()
 {
-    if (m_messages.messages().isEmpty()) {
+    if (m_temporaryChat || m_messages.messages().isEmpty()) {
         return;
     }
     Conversation conversation;

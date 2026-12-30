@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 
 namespace MyChatty {
 
@@ -75,6 +76,10 @@ static Conversation conversationFromJson(const QJsonObject &object)
 
 QString ConversationStore::storagePath()
 {
+    if (QStandardPaths::isTestModeEnabled()) {
+        static const QTemporaryDir history;
+        return history.filePath("conversations.json");
+    }
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(dir);
     return dir + "/conversations.json";

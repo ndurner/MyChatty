@@ -27,6 +27,7 @@ class ChatControllerTestAccess;
 class ChatController : public QObject {
     Q_OBJECT
     Q_PROPERTY(QAbstractItemModel *messages READ messages CONSTANT)
+    Q_PROPERTY(bool temporaryChat READ temporaryChat NOTIFY temporaryChatChanged)
     Q_PROPERTY(QVariantList sharedFolders READ sharedFolders NOTIFY sharedFoldersChanged)
     Q_PROPERTY(QVariantList pendingAttachments READ pendingAttachments NOTIFY pendingAttachmentsChanged)
     Q_PROPERTY(QVariantList recents READ recents NOTIFY recentsChanged)
@@ -96,6 +97,8 @@ public:
     Q_INVOKABLE void shareMessage(int row);
     Q_INVOKABLE void readAloud(int row);
     Q_INVOKABLE void resolveToolApproval(int row, const QString &decision);
+    bool temporaryChat() const { return m_temporaryChat; }
+    Q_INVOKABLE void startTemporaryChat();
     Q_INVOKABLE void newChat();
     Q_INVOKABLE void loadConversation(const QString &id);
     Q_INVOKABLE void exportConversation(const QString &id);
@@ -107,6 +110,7 @@ public:
 signals:
     void sharedFoldersChanged();
     void pendingAttachmentsChanged();
+    void temporaryChatChanged();
     void recentsChanged();
     void selectedProviderChanged();
     void selectedModelChanged();
@@ -142,6 +146,7 @@ private:
     void resetStreamBuffer();
     void retireClient();
     void ensureCurrentConversationId();
+    void leaveTemporaryChat();
     void importAttachmentsToWorkspace(const QList<Attachment> &attachments);
     void persistCurrentConversation();
     void refreshRecents();
@@ -189,6 +194,7 @@ private:
     void clearSharedFolders();
     SharedFolders m_sharedFolders;
     QString m_currentConversationId;
+    bool m_temporaryChat = false;
     QString m_selectedProvider = "OpenRouter";
     QString m_selectedModel = "Gemma 4 Free";
     QString m_selectedProviderCategory;

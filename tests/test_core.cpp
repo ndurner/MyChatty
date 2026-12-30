@@ -2697,6 +2697,51 @@ private slots:
         QCOMPARE(PersistentApiClientProbe::sendCount, 2);
     }
 
+    void temporaryChatStaysOutOfHistory()
+    {
+        // No settings or API key. The missing-key response exercises the save path offline.
+        ChatController controller(nullptr);
+        controller.sendMessage("Saved conversation");
+        const auto saved = controller.recents();
+        QVERIFY(!saved.isEmpty());
+        const auto id = ChatControllerTestAccess::conversationId(controller);
+        QVERIFY(!id.isEmpty());
+        QFile history(ConversationStore::storagePath());
+        QVERIFY(history.open(QIODevice::ReadOnly));
+        const auto before = history.readAll();
+        history.close();
+
+        controller.newChat();
+        controller.startTemporaryChat();
+        QVERIFY(controller.temporaryChat());
+        controller.sendMessage("Temporary question");
+        controller.sendMessage("Follow-up");
+        QCOMPARE(controller.messages()->rowCount(), 4);
+        controller.forkConversation(1);
+        controller.amendUserMessage(0, "Temporary edit");
+        QVERIFY(controller.temporaryChat());
+        QCOMPARE(controller.recents(), saved);
+        controller.loadConversation(id);
+        QVERIFY(!controller.temporaryChat());
+        QCOMPARE(controller.messages()->rowCount(), 2);
+        QVERIFY(history.open(QIODevice::ReadOnly));
+        QCOMPARE(history.readAll(), before);
+        history.close();
+
+        controller.newChat();
+        controller.startTemporaryChat();
+        controller.sendMessage("Another temporary question");
+        controller.newChat();
+        QVERIFY(!controller.temporaryChat());
+        QCOMPARE(controller.messages()->rowCount(), 0);
+        controller.sendMessage("Back to normal");
+        QVERIFY(controller.recents() != saved);
+        QVERIFY(history.open(QIODevice::ReadOnly));
+        const auto after = history.readAll();
+        QVERIFY(after.contains("Back to normal"));
+        QVERIFY(!after.contains("Another temporary question"));
+    }
+
     void newChatClearsQueuedPrompts()
     {
         ChatController controller(nullptr);
