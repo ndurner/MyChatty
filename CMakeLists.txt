@@ -146,6 +146,23 @@ set_target_properties(MyChatty PROPERTIES
 )
 target_link_libraries(MyChatty PRIVATE mychatty_core Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::QuickDialogs2)
 
+set(icon_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/app/icons")
+if(WIN32)
+    target_sources(MyChatty PRIVATE src/app/icons/icon.rc)
+    set_property(SOURCE src/app/icons/icon.rc PROPERTY INCLUDE_DIRECTORIES "${icon_dir}")
+elseif(IOS)
+    set_source_files_properties("${icon_dir}/Assets.xcassets" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    target_sources(MyChatty PRIVATE "${icon_dir}/Assets.xcassets")
+    set_target_properties(MyChatty PROPERTIES XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME AppIcon)
+elseif(APPLE)
+    set_source_files_properties("${icon_dir}/MyChatty.icns" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    target_sources(MyChatty PRIVATE "${icon_dir}/MyChatty.icns")
+    set_target_properties(MyChatty PROPERTIES MACOSX_BUNDLE_ICON_FILE MyChatty.icns)
+elseif(NOT ANDROID)
+    set(icon_base "${icon_dir}/Assets.xcassets/AppIcon.appiconset")
+    qt_add_resources(MyChatty "app_icon" PREFIX "/" BASE "${icon_base}" FILES "${icon_base}/MyChatty.png")
+endif()
+
 qt_add_qml_module(MyChatty
     URI MyChatty
     VERSION 1.0
