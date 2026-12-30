@@ -4,6 +4,7 @@
 #include "SettingsStore.h"
 
 #include <QGuiApplication>
+#include <QIcon>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -13,6 +14,9 @@
 int main(int argc, char *argv[])
 {
     QGuiApplication app(argc, argv);
+#if !defined(Q_OS_WIN) && !defined(Q_OS_DARWIN) && !defined(Q_OS_ANDROID)
+    app.setWindowIcon(QIcon(QStringLiteral(":/MyChatty.png")));
+#endif
     QCoreApplication::setOrganizationName("NilsDurner");
     QCoreApplication::setApplicationName("MyChatty");
     QCoreApplication::setApplicationVersion(MYCHATTY_VERSION);

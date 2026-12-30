@@ -8,6 +8,7 @@
         android:name="org.qtproject.qt.android.bindings.QtApplication"
         android:hardwareAccelerated="true"
         android:label="MyChatty"
+        android:icon="@mipmap/mychatty"
         android:allowNativeHeapPointerTagging="false"
         android:allowBackup="true">
         <activity
