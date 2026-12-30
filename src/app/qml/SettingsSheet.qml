@@ -97,7 +97,7 @@ Popup {
                             page = "settings"
                             return
                         }
-                        const needsModels = store.anthropicKey.trim().length > 0 && !store.anthropicModelCount
+                        const needsModels = (store.anthropicKey.trim().length > 0 || store.gatewaySignedIn) && !store.anthropicModelCount
                         root.savingModels = needsModels
                         store.save(true)
                         if (!needsModels)
@@ -193,6 +193,14 @@ Popup {
                             y: 18
                             width: parent.width - 36
                             spacing: 12
+                            ConnectorPanel {
+                                width: parent.width
+                                hub: root.controller.connectors
+                                store: root.store
+                                account: root.controller.microsoft365
+                                enabled: !root.controller.busy
+                                bootstrapOnly: true
+                            }
                             LabeledSecretField {
                                 width: parent.width
                                 label: "Base URL"
@@ -204,11 +212,13 @@ Popup {
                             LabeledSecretField {
                                 width: parent.width
                                 label: "API key"
+                                visible: !store.gatewaySignedIn
                                 value: store.anthropicKey
                                 onEdited: value => store.anthropicKey = value
                             }
                             ComboBox {
                                 width: parent.width
+                                visible: !store.gatewaySignedIn
                                 model: ["API key (x-api-key)", "Bearer token (Authorization)"]
                                 currentIndex: store.anthropicBearer ? 1 : 0
                                 onActivated: index => store.anthropicBearer = index === 1
@@ -241,6 +251,125 @@ Popup {
                                     flat: true
                                     text: "Refresh"
                                     onClicked: store.discoverAnthropicModels()
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        text: "Connectors"
+                        color: "#969696"
+                        font.pixelSize: 21
+                        font.weight: Font.Bold
+                        leftPadding: 18
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: connectorPanel.implicitHeight + 36
+                        color: "#ffffff"
+                        radius: 26
+                        ConnectorPanel {
+                            id: connectorPanel
+                            x: 18
+                            y: 18
+                            width: parent.width - 36
+                            hub: root.controller.connectors
+                            store: root.store
+                            account: root.controller.microsoft365
+                            enabled: !root.controller.busy
+                        }
+                    }
+                    Text {
+                        visible: !!root.controller.microsoft365
+                        text: "Microsoft 365"
+                        color: "#969696"
+                        font.pixelSize: 21
+                        font.weight: Font.Bold
+                        leftPadding: 18
+                    }
+                    Rectangle {
+                        id: microsoftCard
+                        readonly property var account: root.controller.microsoft365
+                        visible: !!account
+                        enabled: !root.controller.busy
+                        width: parent.width
+                        height: microsoftSettings.implicitHeight + 36
+                        color: "#ffffff"
+                        radius: 26
+                        Column {
+                            id: microsoftSettings
+                            x: 18
+                            y: 18
+                            width: parent.width - 36
+                            spacing: 12
+                            Text {
+                                width: parent.width
+                                wrapMode: Text.Wrap
+                                color: "#444444"
+                                textFormat: Text.PlainText
+                                text: root.controller.connectors.microsoftAccess
+                            }
+                            Text {
+                                width: parent.width
+                                visible: !!root.controller.connectors.microsoftName
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                text: "Managed by " + root.controller.connectors.microsoftName
+                            }
+                            LabeledSecretField {
+                                id: tenantIdField
+                                width: parent.width
+                                label: "Directory (tenant) ID"
+                                placeholder: "Microsoft Entra tenant ID"
+                                secret: false
+                                visible: !!microsoftCard.account && !microsoftCard.account.connected
+                                enabled: visible && !microsoftCard.account.busy && !root.controller.connectors.microsoftName
+                                property string manualValue: microsoftCard.account ? microsoftCard.account.tenantId : ""
+                                value: root.controller.connectors.microsoftName ? root.controller.connectors.registration.tenant : manualValue
+                                onEdited: input => manualValue = input
+                            }
+                            LabeledSecretField {
+                                id: clientIdField
+                                width: parent.width
+                                label: "Application (client) ID"
+                                placeholder: "Desktop app registered for localhost"
+                                secret: false
+                                visible: tenantIdField.visible
+                                enabled: tenantIdField.enabled
+                                property string manualValue: microsoftCard.account ? microsoftCard.account.clientId : ""
+                                value: root.controller.connectors.microsoftName ? root.controller.connectors.registration.client : manualValue
+                                onEdited: input => manualValue = input
+                            }
+                            Text {
+                                width: parent.width
+                                wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
+                                color: "#444444"
+                                text: microsoftCard.account ? (microsoftCard.account.connected
+                                    ? (root.controller.connectors.microsoftAccess && microsoftCard.account.restriction()) || microsoftCard.account.status
+                                    : microsoftCard.account.status) : ""
+                            }
+                            Flow {
+                                width: parent.width
+                                spacing: 8
+                                Button {
+                                    visible: !!microsoftCard.account && !microsoftCard.account.busy
+                                    text: microsoftCard.account && microsoftCard.account.connected ? "Check connection" : "Connect"
+                                    onClicked: {
+                                        if (microsoftCard.account.connected)
+                                            microsoftCard.account.checkConnection()
+                                        else
+                                            microsoftCard.account.signIn(tenantIdField.value, clientIdField.value)
+                                    }
+                                }
+                                Button {
+                                    visible: !!microsoftCard.account && microsoftCard.account.connected && !microsoftCard.account.busy
+                                    text: "Disconnect"
+                                    onClicked: microsoftCard.account.disconnectAccount()
+                                }
+                                Button {
+                                    visible: !!microsoftCard.account && microsoftCard.account.busy
+                                    text: "Cancel"
+                                    onClicked: microsoftCard.account.cancel()
                                 }
                             }
                         }

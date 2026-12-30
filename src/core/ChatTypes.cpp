@@ -1,4 +1,5 @@
 #include "ChatTypes.h"
+#include "MicrosoftGraph.h"
 
 #include "ApiProtocolAdapter.h"
 
@@ -442,7 +443,9 @@ static QList<QJsonObject> webBrowserTools(bool includeScreenshots)
 
 QList<QJsonObject> localFunctionTools(const ChatRequest &request)
 {
-    QList<QJsonObject> tools;
+    QList<QJsonObject> tools = request.connectorTools;
+    if (request.enableMicrosoft365)
+        tools.append(MicrosoftGraph::tools(request.microsoftRegistration));
     if (request.enableJavaScriptUse)
         tools.append(evalJavaScriptTool(request.hasSharedFolders, request.model.supportsImages));
     if (request.enableWebBrowser)

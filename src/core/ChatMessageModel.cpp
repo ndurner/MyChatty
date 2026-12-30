@@ -4,6 +4,7 @@
 #include "MarkdownRenderer.h"
 
 #include <QJsonDocument>
+#include <QRegularExpression>
 
 namespace MyChatty {
 namespace {
@@ -31,6 +32,15 @@ QString compactJson(const QJsonValue &value)
 
 QString toolLabel(const QString &name)
 {
+    if (name.startsWith("mcp_")) {
+        static const QRegularExpression alias("^mcp_(.+)_[0-9a-f]{12}$");
+        const auto match = alias.match(name);
+        if (match.hasMatch()) return match.captured(1).replace('_',' ');
+    }
+    if (name == "get_me")
+        return QStringLiteral("Microsoft 365 profile");
+    if (name == "outlook_email_search")
+        return QStringLiteral("Outlook search");
     if (name == "web_search_exa")
         return QStringLiteral("Exa Search");
     if (name == QStringLiteral("eval_javascript")) {

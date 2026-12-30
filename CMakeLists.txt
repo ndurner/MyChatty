@@ -36,6 +36,12 @@ add_library(mychatty_core STATIC
     src/core/MarkdownRenderer.h
     src/core/ModelCatalog.cpp
     src/core/ModelCatalog.h
+    src/core/ConnectorContent.cpp src/core/ConnectorContent.h
+    src/core/ConnectorAuth.cpp src/core/ConnectorAuth.h
+    src/core/ConnectorHub.cpp src/core/ConnectorHub.h
+    src/core/McpSession.cpp src/core/McpSession.h
+    src/core/MicrosoftGraph.cpp
+    src/core/MicrosoftGraph.h
     src/core/AnthropicAPI.cpp
     src/core/AnthropicAPI.h
     src/core/AnthropicProtocol.cpp
@@ -62,6 +68,43 @@ add_library(mychatty_core STATIC
 )
 target_include_directories(mychatty_core PUBLIC src/core)
 target_link_libraries(mychatty_core PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::WebSockets Qt6::WebView)
+# Optional in-memory document readers. Do not require private Qt headers on
+# platforms where they aren't packaged with the SDK.
+if(NOT IOS AND NOT ANDROID)
+    find_package(Qt6CorePrivate QUIET)
+    if(TARGET Qt6::CorePrivate AND Qt6_VERSION VERSION_GREATER_EQUAL 6.10)
+        target_link_libraries(mychatty_core PRIVATE Qt6::CorePrivate)
+        target_compile_definitions(mychatty_core PRIVATE MYCHATTY_ZIP)
+    endif()
+    find_package(Qt6Pdf QUIET)
+    if(TARGET Qt6::Pdf)
+        target_link_libraries(mychatty_core PRIVATE Qt6::Pdf)
+        target_compile_definitions(mychatty_core PRIVATE MYCHATTY_PDF)
+    endif()
+endif()
+option(MYCHATTY_ENABLE_MICROSOFT365 "Enable Microsoft 365 when Qt Network Authorization is available" ON)
+if((WIN32 OR APPLE) AND NOT IOS)
+    target_sources(mychatty_core PRIVATE src/core/MicrosoftTokenStore.cpp src/core/MicrosoftTokenStore.h)
+    target_compile_definitions(mychatty_core PRIVATE MYCHATTY_CONNECTOR_STORE)
+    if(WIN32)
+        target_link_libraries(mychatty_core PRIVATE crypt32)
+    else()
+        target_link_libraries(mychatty_core PRIVATE "-framework Security" "-framework CoreFoundation")
+    endif()
+    if(Qt6_VERSION VERSION_GREATER_EQUAL 6.9)
+        find_package(Qt6 QUIET COMPONENTS NetworkAuth)
+    endif()
+    if(TARGET Qt6::NetworkAuth)
+        target_compile_definitions(mychatty_core PRIVATE MYCHATTY_CONNECTOR_OAUTH)
+        target_link_libraries(mychatty_core PRIVATE Qt6::NetworkAuth)
+        if(MYCHATTY_ENABLE_MICROSOFT365)
+            target_sources(mychatty_core PRIVATE src/core/Microsoft365.cpp src/core/Microsoft365.h)
+            target_compile_definitions(mychatty_core PUBLIC MYCHATTY_MICROSOFT365)
+        endif()
+    else()
+        message(STATUS "Qt Network Authorization unavailable, browser OAuth and Microsoft 365 disabled")
+    endif()
+endif()
 if(WIN32)
     target_sources(mychatty_core PRIVATE src/core/ComTools.cpp src/core/ComTools.h)
     target_link_libraries(mychatty_core PRIVATE ole32 oleaut32 gdi32)
@@ -113,6 +156,7 @@ qt_add_qml_module(MyChatty
         src/app/qml/AttachmentMenuRow.qml
         src/app/qml/ChatBubble.qml
         src/app/qml/Composer.qml
+        src/app/qml/ConnectorPanel.qml
         src/app/qml/Chevron.qml
         src/app/qml/IconButton.qml
         src/app/qml/LabeledSecretField.qml

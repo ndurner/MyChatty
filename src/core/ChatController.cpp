@@ -1,4 +1,5 @@
 #include "ChatController.h"
+#include "MicrosoftGraph.h"
 
 #include "ApiProtocolAdapter.h"
 #include "ChatSerializer.h"
@@ -99,7 +100,14 @@ static QString takeChunk(QString &buffer, int maxCharacters)
 ChatController::ChatController(SettingsStore *settings, QObject *parent)
     : QObject(parent)
     , m_settings(settings)
+    , m_connectors(settings)
 {
+#ifdef MYCHATTY_MICROSOFT365
+    m_microsoft.registration = [this] { return m_connectors.microsoftEntry(); };
+    m_microsoft.accessIssue = [this](const QString &tenant, const QString &client) {
+        return m_connectors.microsoftIssue(tenant, client);
+    };
+#endif
     if (m_settings) {
         connect(m_settings, &SettingsStore::anthropicModelsChanged, this, &ChatController::refreshAnthropicOptions);
     }
@@ -113,6 +121,15 @@ ChatController::ChatController(SettingsStore *settings, QObject *parent)
     connect(&m_speech, &SpeechService::failed, this, [this](const QString &message) {
         setToast(message);
     });
+}
+
+QObject *ChatController::microsoft365()
+{
+#ifdef MYCHATTY_MICROSOFT365
+    return &m_microsoft;
+#else
+    return nullptr;
+#endif
 }
 
 QAbstractItemModel *ChatController::messages()
@@ -608,8 +625,10 @@ void ChatController::appendAssistantAndBeginRequest()
     }
 
     if (request.apiKey.trimmed().isEmpty()) {
-        assistant.text = QStringLiteral("Missing %1 API key. Add it in Settings.")
-                             .arg(ModelCatalog::providerDisplayName(request.model.providerLabel));
+        assistant.text = request.model.provider == ApiProvider::AnthropicMessages && m_connectors.gateway()
+            ? QStringLiteral("Sign in to the gateway or refresh bootstrap in Settings → Claude Platform.")
+            : QStringLiteral("Missing %1 API key. Add it in Settings.")
+                  .arg(ModelCatalog::providerDisplayName(request.model.providerLabel));
         assistant.streaming = false;
         m_messages.update(assistantRow, assistant);
         persistCurrentConversation();
@@ -657,6 +676,12 @@ ChatRequest ChatController::makeRequest() const
         request.trustedDirectories.removeDuplicates();
     }
     request.enableWebBrowser = m_settings && m_settings->webBrowserEnabled();
+#ifdef MYCHATTY_MICROSOFT365
+    request.enableMicrosoft365 = m_microsoft.connected() && m_microsoft.restriction().isEmpty();
+    if (request.enableMicrosoft365)
+        request.microsoftRegistration = m_connectors.microsoftEntry();
+#endif
+    request.connectorTools = m_connectors.tools();
     request.enablePageScreenshots = m_settings && m_settings->pageScreenshotsEnabled();
     request.stream = true;
     return request;
@@ -858,6 +883,12 @@ void ChatController::resetStreamBuffer()
 
 void ChatController::retireClient()
 {
+    if (std::exchange(m_connectorPending, false)) {
+        m_connectors.cancelCall();
+#ifdef MYCHATTY_MICROSOFT365
+        m_microsoft.cancel();
+#endif
+    }
     stopScript();
     m_exaSearch.reset();
     ApiClient *client = m_client.release();
@@ -901,7 +932,9 @@ bool ChatController::processToolBatch(ToolBatch batch, bool firstApproved)
         ToolCall call = batch.remainingCalls.takeFirst();
         const bool approved = std::exchange(firstApproved, false);
         const bool browser = call.name == "open_web_page";
-        if (batch.provider == ApiProvider::AnthropicMessages || call.name == "eval_javascript" || browser) {
+        const bool microsoft = MicrosoftGraph::isTool(call.name);
+        const bool mcp = call.name.startsWith("mcp_");
+        if (mcp || microsoft || batch.provider == ApiProvider::AnthropicMessages || call.name == "eval_javascript" || browser) {
             const auto tools = localFunctionTools(m_turnRequest);
             const bool offered = std::any_of(tools.begin(), tools.end(), [&](const QJsonObject &tool) {
                 return tool.value("name") == call.name;
@@ -913,10 +946,14 @@ bool ChatController::processToolBatch(ToolBatch batch, bool firstApproved)
             }
         }
         bool serverApproved = false;
+        const bool connector = mcp || microsoft;
+        const auto policy = mcp ? m_connectors.toolApproval(call.name)
+            : ConnectorHub::ToolApproval{call.name, microsoft && MicrosoftGraph::writes(call.name)
+                ? McpSession::Approval::Confirm : McpSession::Approval::Chat};
         if (!approved && !browser && batch.provider == ApiProvider::AnthropicMessages) {
             if (!m_turnRequest.anthropicSafeguards) {
                 call.reviewReason.clear();
-            } else if (m_approvalMode == "review" || !call.reviewReason.isEmpty()) {
+            } else if (!policy.manualOnly() && (m_approvalMode == "review" || !call.reviewReason.isEmpty())) {
                 serverApproved = call.serverVerdict == ToolCall::Verdict::NotFlagged;
                 const QString outcome = serverApproved ? "not_flagged"
                     : call.serverVerdict == ToolCall::Verdict::Flagged ? "flagged" : "unavailable";
@@ -929,8 +966,31 @@ bool ChatController::processToolBatch(ToolBatch batch, bool firstApproved)
             }
         }
         if (!approved && !browser && !serverApproved
-            && (!call.reviewReason.isEmpty() || (m_approvalMode != "always" && call.name == "eval_javascript"))) {
-            requestToolApproval(std::move(batch), call);
+            && (policy.manualOnly() || !call.reviewReason.isEmpty()
+                || (m_approvalMode != "always" && (connector || call.name == "eval_javascript")))) {
+            requestToolApproval(std::move(batch), call, policy);
+            return true;
+        }
+        if (connector) {
+            m_pendingToolApproval = {true, {}, call, std::move(batch)};
+            m_connectorPending = true;
+            auto done = [this](QJsonObject output) {
+                m_connectorPending = false;
+                if (!m_turnRequest.model.supportsImages && output.contains("images")) {
+                    output.remove("images");
+                    output["imageNotice"] = "The selected model cannot receive images.";
+                }
+                auto pending = std::exchange(m_pendingToolApproval, {});
+                pending.batch.completedOutputs.append(protocolAdapter(pending.batch.provider)
+                    .serializeToolOutput(pending.call.id, output));
+                processToolBatch(std::move(pending.batch));
+            };
+#ifdef MYCHATTY_MICROSOFT365
+            if (microsoft)
+                m_microsoft.execute(call.name, call.arguments, std::move(done));
+            else
+#endif
+                m_connectors.execute(call.name, call.arguments, std::move(done));
             return true;
         }
         if (call.name == "eval_javascript") {
@@ -1078,7 +1138,8 @@ void ChatController::startScriptFetch(ScriptSession::Request fetch)
     });
 }
 
-void ChatController::requestToolApproval(ToolBatch batch, const ToolCall &call)
+void ChatController::requestToolApproval(ToolBatch batch, const ToolCall &call,
+                                         const ConnectorHub::ToolApproval &policy)
 {
     m_pendingToolApproval = {};
     m_pendingToolApproval.active = true;
@@ -1086,10 +1147,38 @@ void ChatController::requestToolApproval(ToolBatch batch, const ToolCall &call)
     m_pendingToolApproval.batch = std::move(batch);
 
     const bool script = call.name == "eval_javascript";
+    const auto arguments = QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact));
     const QString action = script ? call.arguments.value("javascript_source_code").toString()
-        : call.name + " " + QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact));
-    reviewApproval({{"type", "tool_review"}, {"tool", call.name}, {"reason", call.reviewReason},
-                    {"arguments", action}}, action, !call.reviewReason.isEmpty());
+        : policy.label + " " + arguments;
+    QJsonObject approval{{"type", "tool_review"}, {"tool", policy.label}, {"reason", call.reviewReason},
+                         {"arguments", action}};
+    const auto provider = m_pendingToolApproval.batch.provider;
+    const auto destination = provider == ApiProvider::AnthropicMessages
+        ? QUrl(m_turnRequest.anthropicBaseUrl).host() : ModelCatalog::providerName(provider);
+    if (MicrosoftGraph::isTool(call.name) || call.name.startsWith("mcp_")) {
+        QString reason;
+        if (policy.manualOnly()) {
+            approval["manualOnly"] = true;
+            if (MicrosoftGraph::isTool(call.name)) {
+                approval["microsoftWrite"] = true;
+                reason = MicrosoftGraph::description(call.name) + " ";
+            } else if (policy.mode == McpSession::Approval::TrustFirst) {
+                approval["trustTool"] = true;
+                m_pendingToolApproval.approvalSession = policy.session;
+                reason = "May change data. Trust applies to this tool until disconnect. ";
+            } else if (policy.mode == McpSession::Approval::AskSession) {
+                m_pendingToolApproval.approvalSession = policy.session;
+                reason = "After approval, this tool follows chat settings until disconnect. ";
+            } else {
+                reason = "May change data. ";
+            }
+        }
+        reason += QString("Result shared with %1 and saved in this chat.").arg(destination);
+        if (!call.reviewReason.isEmpty()) reason += "\n" + call.reviewReason;
+        approval["reason"] = reason;
+        approval["arguments"] = call.arguments.isEmpty() ? QString{} : arguments;
+    }
+    reviewApproval(approval, action, approval["manualOnly"].toBool() || !call.reviewReason.isEmpty());
 }
 
 void ChatController::setApprovalMode(const QString &mode)
@@ -1223,7 +1312,9 @@ void ChatController::appendToolOutputsAndContinue(const ToolBatch &batch)
     m_messages.append(assistant);
     const int assistantRow = m_messages.rowCount() - 1;
 
-    auto next = batch.provider == ApiProvider::AnthropicMessages ? m_turnRequest : makeRequest();
+    auto next = batch.provider == ApiProvider::AnthropicMessages || m_turnRequest.enableMicrosoft365
+        || !m_turnRequest.connectorTools.isEmpty()
+        ? m_turnRequest : makeRequest();
     if (batch.provider == ApiProvider::AnthropicMessages)
         next.anthropicSafeguards = m_approvalMode == "review";
     next.history = m_messages.messages();
@@ -1298,7 +1389,7 @@ void ChatController::amendUserMessage(int row, const QString &text)
 
 void ChatController::forkConversation(int row)
 {
-    if (m_client || m_exaSearch || m_script || m_reviewReply) {
+    if (m_client || m_exaSearch || m_connectorPending || m_script || m_reviewReply) {
         retireClient();
     }
     resetStreamBuffer();
@@ -1361,8 +1452,13 @@ void ChatController::resolveToolApproval(int row, const QString &decision)
 
     const QString normalized = decision.trimmed().toLower();
     const bool denied = normalized == QStringLiteral("no");
-    if (!denied && normalized != "yes" && normalized != "review")
+    const bool trust = normalized == "trust" && message.approval.value("trustTool").toBool();
+    if (!denied && normalized != "yes" && !trust
+        && !(normalized == "review" && !message.approval.value("manualOnly").toBool()))
         return;
+    if (!denied && m_pendingToolApproval.approvalSession
+        && (trust || !message.approval.value("trustTool").toBool()))
+        m_pendingToolApproval.approvalSession->trustTool(m_pendingToolApproval.call.name);
     QJsonObject approval = message.approval;
     approval[QStringLiteral("status")] = denied ? QStringLiteral("denied") : QStringLiteral("approved");
     approval[QStringLiteral("decision")] = normalized;
@@ -1370,7 +1466,7 @@ void ChatController::resolveToolApproval(int row, const QString &decision)
     m_messages.update(row, message);
 
     m_pendingToolApproval.approvalId.clear();
-    if (normalized == "review")
+    if (normalized == "review" || (trust && m_approvalMode == "ask"))
         setApprovalMode("review");
     if (approval.contains("threadId") && m_script) {
         if (!denied)
@@ -1460,7 +1556,7 @@ void ChatController::clearSharedFolders()
 
 void ChatController::newChat()
 {
-    if (m_client || m_exaSearch || m_script || m_reviewReply) {
+    if (m_client || m_exaSearch || m_connectorPending || m_script || m_reviewReply) {
         retireClient();
     }
     resetStreamBuffer();
@@ -1483,7 +1579,7 @@ void ChatController::loadConversation(const QString &id)
 {
     for (const Conversation &conversation : m_conversations) {
         if (conversation.id == id) {
-            if (m_client || m_exaSearch || m_script || m_reviewReply)
+            if (m_client || m_exaSearch || m_connectorPending || m_script || m_reviewReply)
                 retireClient();
             setBusy(false);
             resetStreamBuffer();
@@ -1661,7 +1757,7 @@ void ChatController::clearToast()
 
 void ChatController::loadDemoConversation()
 {
-    if (m_client || m_exaSearch || m_script || m_reviewReply) {
+    if (m_client || m_exaSearch || m_connectorPending || m_script || m_reviewReply) {
         retireClient();
     }
     resetStreamBuffer();
@@ -1757,7 +1853,7 @@ QString ChatController::apiKeyForModel(const ModelInfo &model) const
         return m_settings->nvidiaKey();
     }
     if (model.provider == ApiProvider::AnthropicMessages)
-        return m_settings->anthropicKey();
+        return m_settings->inferenceKey();
     return m_settings->openAIKey();
 }
 

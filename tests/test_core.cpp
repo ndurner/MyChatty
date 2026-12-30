@@ -8,6 +8,12 @@
 #include "ChatTypes.h"
 #include "MarkdownRenderer.h"
 #include "ModelCatalog.h"
+#include "MicrosoftGraph.h"
+#include "ConnectorContent.h"
+#ifdef MYCHATTY_MICROSOFT365
+#include "MicrosoftTokenStore.h"
+#endif
+#include <QUrlQuery>
 #include "DecisionReview.h"
 #include "OpenaiResponsesAPI.h"
 #include "SseParser.h"
@@ -16,6 +22,12 @@
 #include "ThreadTools.h"
 
 #include <QBuffer>
+#include <QCryptographicHash>
+#include <QDesktopServices>
+#include <QTcpSocket>
+#include <QTcpServer>
+#include <QGuiApplication>
+#include <iostream>
 #include <QImage>
 #include <QJsonDocument>
 #include <QDir>
@@ -35,6 +47,87 @@
 
 using namespace MyChatty;
 
+static QByteArray fixtureMcpReply(const QJsonObject &msg)
+{
+    auto tool = [](QString name) {
+        return QJsonObject{{"name",name},{"inputSchema",QJsonObject{{"type","object"},{"properties",QJsonObject{}}}}};
+    };
+    QJsonObject result;
+    if (msg["method"] == "initialize")
+        result = {{"protocolVersion","2025-11-25"},{"capabilities",QJsonObject{{"tools",QJsonObject{}},
+                  {"resources",QJsonObject{}},{"prompts",QJsonObject{}}}}};
+    if (msg["method"] == "resources/read")
+        result = {{"contents",QJsonArray{QJsonObject{{"text","resource text"}}}}};
+    if (msg["method"] == "prompts/get")
+        result = {{"messages",QJsonArray{QJsonObject{{"role","user"},{"content",QJsonObject{{"type","text"},{"text","prompt text"}}}}}}};
+    if (msg["method"] == "tools/list") {
+        auto read = tool("lookup");
+        read["annotations"] = QJsonObject{{"readOnlyHint",true}};
+        auto change = tool("update");
+        change["annotations"] = QJsonObject{{"readOnlyHint",false}};
+        result = {{"tools",QJsonArray{tool("echo"),tool("write"),read,change,tool("restricted"),tool("once")}}};
+    }
+    if (msg["method"] == "tools/call")
+        result = {{"structuredContent",msg["params"].toObject()["arguments"]}};
+    return QJsonDocument(QJsonObject{{"jsonrpc","2.0"},{"id",msg["id"]},{"result",result}}).toJson(QJsonDocument::Compact);
+}
+
+static QJsonObject fixtureMcpPolicy()
+{
+    return {{"write","blocked"},{"echo","allow"},{"update","allow"},
+            {"restricted","ask"},{"once","ask-session"}};
+}
+
+static void checkMcpApprovals(McpSession &session, const QString &alias, const QString &server);
+
+static void checkMcp(McpSession &session, const QString &server)
+{
+    QSignalSpy failure(&session,&McpSession::failed);
+    session.start();
+    QTRY_VERIFY(session.ready() || !failure.isEmpty());
+    QVERIFY2(failure.isEmpty(),qPrintable(failure.value(0).value(0).toString()));
+    QCOMPARE(session.tools().size(),10);
+    auto lookup = [&](QString method) {
+        for (auto alias : session.tools().keys())
+            if (session.original(alias) == method) return alias;
+        return QString{};
+    };
+    auto alias = lookup("echo");
+    using Mode = McpSession::Approval;
+    QVERIFY(lookup("write").isEmpty());
+    QCOMPARE(session.approval(alias,true),Mode::Chat);
+    QCOMPARE(session.approval(alias,false),Mode::TrustFirst);
+    QCOMPARE(session.approval(lookup("lookup"),true),Mode::Chat);
+    QCOMPARE(session.approval(lookup("lookup"),false),Mode::TrustFirst);
+    QCOMPARE(session.approval(lookup("update"),true),Mode::Confirm);
+    QCOMPARE(session.approval(lookup("restricted"),true),Mode::Confirm);
+    QCOMPARE(session.approval(lookup("once"),true),Mode::AskSession);
+    QCOMPARE(session.approval(lookup("resources/read"),false),Mode::Chat);
+    QCOMPARE(session.approval(lookup("prompts/get"),false),Mode::Chat);
+    QVERIFY(alias.startsWith("mcp_"));
+    QVERIFY(alias.size() <= 64);
+    ChatRequest request;
+    request.connectorTools = session.tools().values();
+    for (auto provider : {ApiProvider::AnthropicMessages,ApiProvider::OpenAIResponses,ApiProvider::OpenRouterChat}) {
+        request.model.provider = provider;
+        const auto payload = QJsonDocument(protocolAdapter(provider).buildPayload(request)).toJson();
+        QVERIFY(payload.contains(alias.toUtf8()));
+    }
+    QJsonObject reply;
+    session.call(alias,{{"message","hello"}},[&](QJsonObject data) { reply = data; });
+    QTRY_VERIFY(!reply.isEmpty());
+    QCOMPARE(reply["structuredContent"].toObject()["message"].toString(),"hello");
+    reply = {};
+    session.call(lookup("resources/read"),{{"uri","mem://test"}},[&](auto r) { reply = r; });
+    QTRY_VERIFY(!reply.isEmpty());
+    QCOMPARE(reply["contents"].toArray().at(0).toObject()["text"].toString(),"resource text");
+    reply = {};
+    session.call(lookup("prompts/get"),{{"name","hello"}},[&](auto r) { reply = r; });
+    QTRY_VERIFY(!reply.isEmpty());
+    QCOMPARE(reply["messages"].toArray().at(0).toObject()["content"].toObject()["text"].toString(),"prompt text");
+    checkMcpApprovals(session,alias,server);
+}
+
 // Feed the real clients fragmented replies without opening a socket.
 class FixtureReply final : public QNetworkReply {
 public:
@@ -47,6 +140,8 @@ public:
         if (!redirect.isEmpty())
             setAttribute(QNetworkRequest::RedirectionTargetAttribute, redirect);
         setRawHeader("Mcp-Session-Id", "abc");
+        if (request.url().host() == "login.microsoftonline.com")
+            setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         open(QIODevice::ReadOnly | QIODevice::Unbuffered);
         QTimer::singleShot(delay, this, [this, body] {
             for (int i = 0; i < body.size(); i += 17) {
@@ -79,10 +174,14 @@ public:
     QList<QUrl> redirects;
     QList<QNetworkRequest> requests;
     QList<QJsonObject> payloads;
+    QList<QByteArray> refreshForms;
     QNetworkReply *createRequest(Operation, const QNetworkRequest &request, QIODevice *body) override
     {
         requests.append(request);
-        payloads.append(body ? QJsonDocument::fromJson(body->readAll()).object() : QJsonObject{});
+        const auto bytes = body ? body->readAll() : QByteArray{};
+        if (request.url().host() == "login.microsoftonline.com")
+            refreshForms.append(bytes);
+        payloads.append(QJsonDocument::fromJson(bytes).object());
         return new FixtureReply(request, replies.isEmpty() ? QByteArray() : replies.takeFirst(), this,
                                 delays.isEmpty() ? 0 : delays.takeFirst(),
                                 redirects.isEmpty() ? QUrl() : redirects.takeFirst());
@@ -167,6 +266,35 @@ public:
 };
 
 namespace MyChatty {
+
+class ConnectorHubTestAccess {
+public:
+    static void attach(ConnectorHub &hub, McpSession &session, QString name, bool managed)
+    {
+        QJsonObject entry{{"name",name},{"transport","http"},{"url","https://example.org/mcp"}};
+        hub.m_state = {};
+        if (managed) {
+            hub.m_state["doc"] = QJsonObject{{"expiresAt",QDateTime::currentMSecsSinceEpoch()+600000},
+                {"mcp",QJsonObject{{"managedServers",QJsonArray{entry}}}}};
+            hub.m_state["linked"] = QJsonObject{{name,entry}};
+        } else {
+            hub.m_state["manual"] = QJsonObject{{name,entry}};
+        }
+        hub.m_sessions.insert(name,&session);
+    }
+    static void detach(ConnectorHub &hub) { hub.m_sessions.clear(); }
+    static void update(ConnectorHub &hub, QJsonObject profile)
+    {
+        profile["expiresAt"] = QDateTime::currentMSecsSinceEpoch() + 300000;
+        hub.m_grant = {"access-fixture","id-fixture",QDateTime::currentDateTimeUtc().addSecs(300)};
+        hub.acceptUpdate(profile);
+    }
+    static void source(ConnectorHub &hub)
+    {
+        hub.m_state["source"] = QJsonObject{{"url","https://example.org/bootstrap"},
+            {"issuer","https://login.example.org"},{"clientId","public"},{"scopes","openid"}};
+    }
+};
 
 class ChatControllerTestAccess {
 public:
@@ -273,6 +401,61 @@ public:
 
 } // namespace MyChatty
 
+static void checkMcpApprovals(McpSession &session, const QString &alias, const QString &server)
+{
+    for (const QString scenario : {"ask","flagged","missing","not_flagged","always","oneCall","custom","trusted"}) {
+        ChatController controller(nullptr);
+        ChatControllerTestAccess::useProbeClient(controller);
+        auto &hub = *static_cast<ConnectorHub *>(controller.connectors());
+        const bool custom = scenario == "oneCall" || scenario == "custom" || scenario == "trusted";
+        ConnectorHubTestAccess::attach(hub,session,server,!custom);
+        auto detach = qScopeGuard([&] { ConnectorHubTestAccess::detach(hub); });
+        ChatRequest request;
+        request.connectorTools = hub.tools();
+        request.anthropicBaseUrl = "https://gateway.example.org";
+        request.anthropicSafeguards = !custom && scenario != "always" && scenario != "ask";
+        controller.setApprovalMode(request.anthropicSafeguards ? "review" : scenario == "ask" ? "ask" : "always");
+        ChatControllerTestAccess::setTurn(controller,request);
+        ChatResult result;
+        result.rawResponse["stop_reason"] = "tool_use";
+        result.rawOutputItems = {QJsonObject{{"type","tool_use"},{"id","lookup"},
+            {"name",alias},{"input",QJsonObject{{"message","hello"}}}}};
+        if (scenario == "flagged" || scenario == "not_flagged") {
+            QJsonObject verdict{{"type","evaluated"},{"outcome",scenario}};
+            QJsonObject status{{"type","available"},{"tool_uses",QJsonObject{{"lookup",verdict}}}};
+            result.rawResponse["safeguard_results"] = QJsonArray{QJsonObject{{"type","dangerous_tool_use"},{"status",status}}};
+        }
+        QSignalSpy prompts(&controller,&ChatController::toolApprovalRequested);
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller,result,ApiProvider::AnthropicMessages));
+        auto &messages = ChatControllerTestAccess::messages(controller);
+        const bool automatic = scenario == "not_flagged" || scenario == "always" || scenario == "trusted";
+        QCOMPARE(prompts.size(),automatic ? 0 : 1);
+        if (!automatic) {
+            const auto card = messages.messages().first().approval;
+            QCOMPARE(card["tool"].toString(),server + " / echo");
+            QCOMPARE(card["arguments"].toString(),"{\"message\":\"hello\"}");
+            QCOMPARE(card["manualOnly"].toBool(),custom);
+            if (scenario == "flagged") QVERIFY(card["reason"].toString().contains("Flagged"));
+            if (scenario == "missing") QVERIFY(card["reason"].toString().contains("verdict"));
+            if (!custom) continue;
+            QVERIFY(card["trustTool"].toBool());
+            controller.resolveToolApproval(0,scenario == "oneCall" ? "yes" : "trust");
+            QCOMPARE(hub.toolApproval(alias).manualOnly(),scenario == "oneCall");
+        }
+        const int row = automatic ? 0 : 1;
+        QTRY_VERIFY(messages.rowCount() > row);
+        QVERIFY(QJsonDocument(messages.messages().at(row).rawOutputItems).toJson().contains("hello"));
+    }
+}
+
+class TestBrowser : public QObject {
+    Q_OBJECT
+public:
+    QUrl url;
+public slots:
+    void open(QUrl target) { url = target; }
+};
+
 class CoreTests : public QObject {
     Q_OBJECT
 
@@ -285,6 +468,769 @@ private slots:
         // Windows QSettings needs an organization for the test registry path.
         QCoreApplication::setOrganizationName("MyChattyTests");
     }
+
+    void connectorConfiguration()
+    {
+        QString error;
+        const QJsonObject remote{{"name","Example"},{"transport","http"},{"url","https://mcp.example.org/mcp"}};
+        const auto v1 = ConnectorHub::parseBootstrap({{"managedMcpServers",QJsonArray{remote}}},error);
+        QVERIFY2(error.isEmpty(),qPrintable(error));
+        QCOMPARE(v1["mcp"].toObject()["managedServers"].toArray().size(),1);
+        QVERIFY(ConnectorHub::parseBootstrap({{"mcp",QJsonObject{{"managedServers",QJsonArray{remote,remote}}}}},error).isEmpty());
+        QVERIFY(!error.isEmpty());
+        auto port = [](QJsonObject entry) { return QJsonObject{{"mcpServers",QJsonObject{{"a",entry}}}}; };
+        for (const auto &bad : QList<QJsonObject>{{{"type","http"},{"url","http://example.org"}},
+             {{"url","https://example.org"},{"command","test"}},{{"url","https://user:pw@example.org"}},
+             {{"command","test"},{"args",QJsonArray{false}}},{{"url","https://host"},{"server","microsoft365"}},
+             {{"url","https://host"},{"headers",QJsonObject{{"Host","other"}}}}}) {
+            QVERIFY(ConnectorHub::parseServers(port(bad),error).isEmpty());
+            QVERIFY(!error.isEmpty());
+        }
+        auto servers = ConnectorHub::parseServers(port({{"type","http"},{"url","https://mcp.example.org/mcp"},
+            {"oauthClientId","mobile"}}),error);
+        QVERIFY2(error.isEmpty(),qPrintable(error));
+        QCOMPARE(servers["a"].toObject()["oauth"].toObject()["clientId"].toString(),"mobile");
+    }
+
+#ifdef MYCHATTY_MICROSOFT365
+    void connectorPublicRegistration()
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost,0));
+        const auto issuer = QString("http://127.0.0.1:%1").arg(server.serverPort());
+        const auto resource = issuer + "/v2/mcp";
+        const auto registration = "MyChatty/Registration/" + QCryptographicHash::hash(
+            QJsonDocument(QJsonArray{resource,issuer,issuer + "/register"}).toJson(),QCryptographicHash::Sha256).toHex();
+        const auto account = "MyChatty/OAuth/" + QCryptographicHash::hash(
+            QJsonDocument(QJsonArray{issuer,"fixture","read:me offline_access",resource,"",issuer + "/token"}).toJson(),
+            QCryptographicHash::Sha256).toHex();
+        TestBrowser browser;
+        QDesktopServices::setUrlHandler("http",&browser,"open");
+        auto cleanup = qScopeGuard([&] {
+            QDesktopServices::unsetUrlHandler("http");
+            MicrosoftTokenStore::remove(registration);
+            MicrosoftTokenStore::remove(account);
+        });
+        QString redirect;
+        QString method = "client_secret_basic";
+        int renewals = 0;
+        connect(&server,&QTcpServer::newConnection,this,[&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket,&QTcpSocket::readyRead,socket,[&,socket] {
+                const auto data = socket->peek(socket->bytesAvailable());
+                const auto i = data.indexOf("\r\n\r\n");
+                if (i < 0) return;
+                const auto n = QRegularExpression("content-length: (\\d+)").match(QString::fromLatin1(data.left(i).toLower()));
+                if (data.size() < i + 4 + n.captured(1).toInt()) return;
+                socket->readAll();
+                const auto body = data.mid(i+4);
+                QVERIFY(!data.contains("unused-secret"));
+                QVERIFY(!data.toLower().contains("authorization:"));
+                QJsonObject result;
+                QByteArray status = "200 OK";
+                if (data.startsWith("GET /.well-known/oauth-protected-resource/v2/mcp ")) {
+                    result = {{"resource",resource},{"authorization_servers",QJsonArray{issuer}},
+                              {"scopes_supported",QJsonArray{"read:me","offline_access"}}};
+                } else if (data.startsWith("GET /.well-known/oauth-authorization-server ")) {
+                    result = {{"issuer",issuer},{"authorization_endpoint",issuer + "/authorize"},
+                              {"token_endpoint",issuer + "/token"},{"registration_endpoint",issuer + "/register"},
+                              {"code_challenge_methods_supported",QJsonArray{"S256"}}};
+                } else if (data.startsWith("POST /register ")) {
+                    const auto request = QJsonDocument::fromJson(body).object();
+                    QCOMPARE(request["token_endpoint_auth_method"].toString(),"none");
+                    redirect = request["redirect_uris"].toArray().first().toString();
+                    status = "201 Created";
+                    result = {{"client_id","fixture"},{"client_secret","unused-secret"},
+                              {"token_endpoint_auth_method",method}};
+                } else {
+                    QVERIFY(data.startsWith("POST /token "));
+                    const QUrlQuery form(QString::fromUtf8(body));
+                    QVERIFY(!form.hasQueryItem("client_secret"));
+                    QCOMPARE(form.queryItemValue("resource",QUrl::FullyDecoded),resource);
+                    QCOMPARE(form.queryItemValue("client_id"),"fixture");
+                    result = {{"access_token","fixture-access"},{"expires_in",3600},{"token_type","Bearer"}};
+                    if (form.queryItemValue("grant_type") == "refresh_token") {
+                        ++renewals;
+                        QVERIFY(!body.contains('+'));
+                        QCOMPARE(form.queryItemValue("refresh_token",QUrl::FullyDecoded),
+                                 renewals == 1 ? "fixture+/%&=" : "rotated");
+                        if (renewals == 1) {
+                            result["refresh_token"] = "rotated";
+                        } else if (renewals == 2) {
+                            status = "503 Service Unavailable";
+                            result = {{"error","temporarily_unavailable"}};
+                        } else {
+                            status = "400 Bad Request";
+                            result = {{"error","invalid_grant"}};
+                        }
+                    } else {
+                        QVERIFY(!form.queryItemValue("code_verifier").isEmpty());
+                        result["refresh_token"] = "fixture+/%&=";
+                    }
+                }
+                const auto json = QJsonDocument(result).toJson();
+                socket->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                              + QByteArray::number(json.size()) + "\r\n\r\n" + json);
+                socket->disconnectFromHost();
+            });
+        });
+        {
+            ConnectorAuth rejected(nullptr);
+            QSignalSpy failure(&rejected,&ConnectorAuth::failed);
+            connect(&rejected,&ConnectorAuth::confirm,&rejected,&ConnectorAuth::proceed);
+            rejected.mcp(QUrl(resource),{},"Bearer");
+            QTRY_COMPARE(failure.size(),1);
+            QVERIFY(browser.url.isEmpty());
+            QVERIFY(MicrosoftTokenStore::read(registration).isEmpty());
+        }
+        method = "none";
+        ConnectorAuth auth(nullptr);
+        Grant grant;
+        QSignalSpy failure(&auth,&ConnectorAuth::failed);
+        connect(&auth,&ConnectorAuth::confirm,&auth,&ConnectorAuth::proceed);
+        connect(&auth,&ConnectorAuth::authorized,this,[&](Grant value) { grant = value; });
+        auth.mcp(QUrl(resource),{},"Bearer");
+        QTRY_VERIFY(!browser.url.isEmpty() || !failure.isEmpty());
+        QVERIFY2(failure.isEmpty(),qPrintable(failure.value(0).value(0).toString()));
+        const auto saved = MicrosoftTokenStore::read(registration);
+        QVERIFY(saved.contains("fixture") && !saved.contains("unused-secret"));
+        const QUrlQuery query(browser.url);
+        QCOMPARE(query.queryItemValue("redirect_uri",QUrl::FullyDecoded),redirect);
+        QCOMPARE(query.queryItemValue("code_challenge_method"),"S256");
+        QCOMPARE(query.queryItemValue("resource",QUrl::FullyDecoded),resource);
+        QVERIFY(!browser.url.toString().contains("unused-secret"));
+        QUrl callback(redirect);
+        QCOMPARE(callback.host(),"127.0.0.1");
+        callback.setQuery(QUrlQuery({{"code","test-code"},{"state",query.queryItemValue("state")}}));
+        QNetworkAccessManager network;
+        network.get(QNetworkRequest(callback));
+        QTRY_VERIFY(grant.valid() || !failure.isEmpty());
+        QVERIFY2(failure.isEmpty(),qPrintable(failure.value(0).value(0).toString()));
+        QCOMPARE(grant.access,"fixture-access");
+        // The original callback port is deliberately still occupied.
+        browser.url.clear();
+        ConnectorAuth restart(nullptr);
+        QSignalSpy restarted(&restart,&ConnectorAuth::authorized);
+        QSignalSpy errors(&restart,&ConnectorAuth::failed);
+        QSignalSpy prompts(&restart,&ConnectorAuth::confirm);
+        restart.mcp(QUrl(resource),{},"Bearer");
+        QTRY_VERIFY(!restarted.isEmpty() || !errors.isEmpty());
+        QVERIFY2(errors.isEmpty(),qPrintable(errors.value(0).value(0).toString()));
+        QCOMPARE(renewals,1);
+        QCOMPARE(MicrosoftTokenStore::read(account),"rotated");
+        QVERIFY(prompts.isEmpty());
+        QVERIFY(!grant.mcpBinding.isEmpty());
+        ConnectorAuth background(nullptr);
+        QSignalSpy backgroundError(&background,&ConnectorAuth::failed);
+        QSignalSpy backgroundPrompt(&background,&ConnectorAuth::confirm);
+        background.resumeMcp(QUrl(resource),grant.mcpBinding);
+        QTRY_COMPARE(backgroundError.size(),1);
+        QVERIFY(backgroundError.first().first().toString().contains("503"));
+        QVERIFY(backgroundPrompt.isEmpty());
+        QCOMPARE(MicrosoftTokenStore::read(account),"rotated");
+        ConnectorAuth expired(nullptr);
+        QSignalSpy signIn(&expired,&ConnectorAuth::confirm);
+        expired.mcp(QUrl(resource),{},"Bearer");
+        QTRY_COMPARE(signIn.size(),1);
+        QCOMPARE(renewals,3);
+        QVERIFY(MicrosoftTokenStore::read(account).isEmpty());
+        QVERIFY(browser.url.isEmpty());
+    }
+
+    void silentConnectorRenewal()
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost,0));
+        const auto issuer = QString("http://127.0.0.1:%1").arg(server.serverPort());
+        const auto dest = issuer + "/bootstrap";
+        auto account = "MyChatty/OAuth/" + QCryptographicHash::hash(
+            QJsonDocument(QJsonArray{issuer,"fixture","openid","",dest,issuer + "/token"}).toJson(),
+            QCryptographicHash::Sha256).toHex();
+        QVERIFY(MicrosoftTokenStore::write(account,"fake+refresh/=&&%"));
+        auto cleanup = qScopeGuard([&] { MicrosoftTokenStore::remove(account); });
+        int tokens = 0;
+        connect(&server,&QTcpServer::newConnection,this,[&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket,&QTcpSocket::readyRead,socket,[&,socket] {
+                auto data = socket->property("request").toByteArray() + socket->readAll();
+                socket->setProperty("request",data);
+                auto i = data.indexOf("\r\n\r\n");
+                if (i < 0) return;
+                const auto n = QRegularExpression("content-length: (\\d+)").match(QString::fromLatin1(data.left(i).toLower()));
+                if (data.size() < i + 4 + n.captured(1).toInt()) return;
+                QJsonObject result;
+                if (data.startsWith("GET /.well-known/openid-configuration ")) {
+                    result = {{"issuer",issuer},{"authorization_endpoint",issuer + "/login"},
+                              {"token_endpoint",issuer + "/token"},{"code_challenge_methods_supported",QJsonArray{"S256"}}};
+                } else {
+                    QVERIFY(data.startsWith("POST /token "));
+                    QVERIFY(data.contains("grant_type=refresh_token"));
+                    const auto form = data.mid(i + 4);
+                    QVERIFY(!form.contains("client_secret"));
+                    QVERIFY(!form.contains("resource="));
+                    QVERIFY(form.contains(tokens ? "refresh_token=rotated" : "refresh_token=fake%2Brefresh%2F%3D%26%26%25"));
+                    ++tokens;
+                    result = {{"access_token","fake-access"},{"id_token","fake-id"},{"refresh_token","rotated"},
+                              {"token_type","Bearer"},{"expires_in",3600}};
+                }
+                const auto response = QJsonDocument(result).toJson();
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                              + QByteArray::number(response.size()) + "\r\n\r\n" + response);
+                socket->disconnectFromHost();
+            });
+        });
+        Grant grant;
+        QString error;
+        ConnectorAuth auth(nullptr);
+        connect(&auth,&ConnectorAuth::failed,this,[&](QString why) { error = why; });
+        connect(&auth,&ConnectorAuth::authorized,this,[&](Grant received) { grant = received; });
+        auth.silent();
+        auth.oidc({{"issuer",issuer},{"clientId","fixture"},{"scopes","openid"},{"bearerTokenType","id_token"}},QUrl(dest));
+        QTRY_VERIFY(grant.valid() || !error.isEmpty());
+        QVERIFY2(error.isEmpty(),qPrintable(error));
+        QCOMPARE(grant.id,"fake-id");
+        QVERIFY(bool(grant.renew));
+        ConnectorAuth next(nullptr);
+        bool rotated = false;
+        connect(&next,&ConnectorAuth::authorized,this,[&](Grant received) { rotated = received.valid(); });
+        grant.renew(&next);
+        QTRY_VERIFY(rotated);
+        QCOMPARE(tokens,2);
+    }
+
+    void connectorCatalogRestart()
+    {
+        const QByteArray key("MyChatty/Test/Connectors/v1");
+        MicrosoftTokenStore::remove(key);
+        auto cleanup = qScopeGuard([&] { MicrosoftTokenStore::remove(key); QSettings().clear(); });
+        const QString tenant = "11111111-1111-4111-8111-111111111111";
+        const QString client = "22222222-2222-4222-8222-222222222222";
+        QJsonObject ms{{"name","Office"},{"server","microsoft365"},{"tenantId",tenant},
+                       {"clientId",client},{"scope","Mail.Read Mail.Send"}};
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto path = QUrl::fromLocalFile(directory.filePath("catalog.json"));
+        auto write = [&](QJsonObject data) {
+            QFile f(path.toLocalFile());
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QVERIFY(f.write(QJsonDocument(data).toJson()) > 0);
+        };
+        auto profile = [&](QJsonObject s) {
+            return QJsonObject{{"$schemaVersion",2},
+                {"inference",QJsonObject{{"provider","gateway"},{"baseUrl","https://example.org/claude"},
+                    {"credential",QJsonObject{{"kind","interactive"},{"oidc",QJsonObject{
+                    {"issuer","https://login.example.org"},{"clientId","public"},{"scopes","openid"},
+                    {"bearerTokenType","id_token"}}}}}}},
+                {"mcp",QJsonObject{{"managedServers",QJsonArray{s}}}},
+                {"plugins",QJsonObject{{"marketplaces",QJsonArray{QJsonObject{{"source","url"}}}}}}};
+        };
+        SettingsStore settings;
+        settings.setAnthropicKey("oldkey");
+        {
+            ConnectorHub hub(&settings);
+            write(profile(ms));
+            hub.importBootstrap(path);
+            QVERIFY(hub.preview().contains("Office"));
+            QCOMPARE(settings.anthropicKey(),"oldkey");
+            hub.apply(true);
+            QVERIFY2(hub.gateway(),qPrintable(hub.status()));
+            QCOMPARE(settings.anthropicBaseUrl(),"https://example.org/claude");
+            QVERIFY(settings.inferenceKey().isEmpty());
+            settings.useGateway("private",QDateTime::currentDateTimeUtc().addSecs(60));
+            settings.save();
+            QCOMPARE(settings.inferenceKey(),"private");
+            QVERIFY(QSettings().value("anthropicKey").toString().isEmpty());
+            QCOMPARE(hub.registration()["tenant"].toString(),tenant);
+            QCOMPARE(hub.registration()["client"].toString(),client);
+            QVERIFY(hub.microsoftAccess().contains("Mail.Send"));
+            QCOMPARE(hub.microsoftName(),"Office");
+            QVERIFY(hub.microsoftIssue(tenant,client).isEmpty());
+            hub.add("Sample","https://example.org/mcp",{});
+            QVERIFY(hub.tools().isEmpty());
+        }
+        ConnectorHub hub(&settings);
+        QCOMPARE(hub.rows().size(),2);
+        QVERIFY(hub.summary().contains("1 marketplaces"));
+        QCOMPARE(hub.microsoftName(),"Office");
+        QVERIFY(hub.microsoftIssue(tenant,client).isEmpty());
+        QVERIFY(!hub.microsoftIssue(client,tenant).isEmpty());
+        ConnectorHubTestAccess::source(hub);
+        settings.useGateway({},{});
+        ms["toolPolicy"] = QJsonObject{{"outlook_email_search","blocked"}};
+        ConnectorHubTestAccess::update(hub,profile(ms));
+        QCOMPARE(settings.inferenceKey(),"id-fixture");
+        QVERIFY(!hub.configuration().contains("id-fixture"));
+        auto changedProfile = profile(ms);
+        auto inf = changedProfile["inference"].toObject();
+        inf["baseUrl"] = "https://other.invalid";
+        changedProfile["inference"] = inf;
+        ConnectorHubTestAccess::update(hub,changedProfile);
+        QCOMPARE(settings.anthropicBaseUrl(),"https://example.org/claude");
+        QVERIFY(!settings.gatewaySignedIn());
+        QVERIFY(!hub.preview().isEmpty());
+        hub.cancel();
+        QVERIFY(hub.microsoftIssue(tenant,client).isEmpty());
+        QVERIFY(!MicrosoftGraph::allowed("outlook_email_search",{},hub.microsoftEntry()));
+        QVERIFY(MicrosoftGraph::allowed("get_me",{},hub.microsoftEntry()));
+        hub.exportServers(path);
+        QFile f(path.toLocalFile());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const auto exported = QJsonDocument::fromJson(f.readAll()).object()["mcpServers"].toObject();
+        f.close();
+        QCOMPARE(exported.size(),1);
+        QCOMPARE(exported["Sample"].toObject()["type"].toString(),"http");
+        QJsonObject remote{{"name","Managed"},{"transport","http"},{"url","https://example.org/a"}};
+        write(profile(remote));
+        hub.importBootstrap(path);
+        hub.apply(false);
+        hub.configure("Managed");
+        auto managed = [&] {
+            for (const auto &row : hub.rows())
+                if (row.toMap()["name"] == "Managed") return row.toMap();
+            return QVariantMap{};
+        };
+        QVERIFY(managed()["canStart"].toBool());
+        remote["url"] = "https://example.org/b";
+        write(profile(remote));
+        hub.importBootstrap(path);
+        hub.apply(false);
+        QVERIFY(!managed()["canStart"].toBool());
+        QVERIFY(managed()["canAdd"].toBool());
+        hub.configure("Managed");
+        QVERIFY(managed()["canStart"].toBool());
+        auto stale = profile(remote);
+        stale["expiresAt"] = QDateTime::currentMSecsSinceEpoch() - 60000;
+        write(stale);
+        hub.importBootstrap(path);
+        hub.apply(false);
+        QVERIFY(!managed()["canStart"].toBool());
+        QVERIFY(!managed()["canAdd"].toBool());
+        write({{"inference",QJsonObject{{"provider","anthropicAws"},{"region","eu-central-1"},{"workspace","wrkspc_test"}}}});
+        hub.importBootstrap(path);
+        hub.apply(true);
+        QVERIFY(settings.anthropicWorkspaceRequired());
+        QCOMPARE(settings.anthropicWorkspaceId(),"wrkspc_test");
+        QVERIFY(!hub.microsoftIssue(tenant,client).isEmpty());
+    }
+#endif
+
+    void mcpUnauthorizedInitialize()
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost,0));
+        const auto url = QString("http://127.0.0.1:%1/v2/mcp").arg(server.serverPort());
+        const auto challenge = QString("Bearer resource_metadata=\"http://127.0.0.1:%1/.well-known/oauth-protected-resource/v2/mcp\"")
+                                   .arg(server.serverPort());
+        connect(&server,&QTcpServer::newConnection,this,[&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket,&QTcpSocket::readyRead,socket,[socket,challenge] {
+                if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n")) return;
+                socket->readAll();
+                socket->write("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: " + challenge.toLatin1()
+                              + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket->disconnectFromHost();
+            });
+        });
+        QJsonObject config{{"name","Example"},{"transport","http"},{"url",url},{"oauth",true}};
+        auto check = [&](bool expectChallenge, QString token = {}) {
+            McpSession session(config);
+            QSignalSpy auth(&session,&McpSession::authenticationRequired);
+            QSignalSpy failed(&session,&McpSession::failed);
+            session.start(token);
+            QTRY_VERIFY(!auth.isEmpty() || !failed.isEmpty());
+            QCOMPARE(auth.size(),expectChallenge ? 1 : 0);
+            if (expectChallenge) QCOMPARE(auth.first().first().toString(),challenge);
+            else QVERIFY(failed.first().first().toString().contains("401"));
+        };
+        check(true);
+        check(false,"rejected");
+        config["headers"] = QJsonObject{};
+        check(true);
+        config["headers"] = QJsonObject{{"authorization","Bearer rejected"}};
+        check(false);
+    }
+
+    void connectorOauthDiscovery()
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost,0));
+        const auto issuer = QString("http://127.0.0.1:%1").arg(server.serverPort());
+        QStringList paths;
+        connect(&server,&QTcpServer::newConnection,this,[&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket,&QTcpSocket::readyRead,socket,[&,socket] {
+                auto data = socket->property("request").toByteArray() + socket->readAll();
+                socket->setProperty("request",data);
+                if (!data.contains("\r\n\r\n")) return;
+                QVERIFY(!data.toLower().contains("authorization:"));
+                auto path = QString::fromLatin1(data.split(' ').at(1));
+                paths << path;
+                const QJsonObject metadata = path.startsWith("/.well-known/oauth-protected-resource")
+                    ? QJsonObject{{"resource",issuer + "/mcp"},{"authorization_servers",QJsonArray{issuer}},
+                                  {"scopes_supported",QJsonArray{"read:me","offline_access"}}}
+                    : QJsonObject{{"issuer",issuer},{"authorization_endpoint",issuer + "/login"},
+                                   {"token_endpoint",issuer + "/token"},{"registration_endpoint",issuer + "/register"},
+                                   {"code_challenge_methods_supported",QJsonArray{"S256"}}};
+                const auto response = QJsonDocument(metadata).toJson();
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                              + QByteArray::number(response.size()) + "\r\n\r\n" + response);
+                socket->disconnectFromHost();
+            });
+        });
+        ConnectorAuth auth(nullptr);
+        QSignalSpy consent(&auth,&ConnectorAuth::confirm);
+        QSignalSpy failures(&auth,&ConnectorAuth::failed);
+        auth.mcp(QUrl(issuer + "/mcp"),{},R"(Bearer scope="read")");
+        QTRY_VERIFY(!consent.isEmpty() || !failures.isEmpty());
+        QVERIFY2(failures.isEmpty(),qPrintable(failures.value(0).value(0).toString()));
+        QVERIFY(auth.signInDetails().endsWith("Requested permissions: read"));
+        QCOMPARE(paths,QStringList({"/.well-known/oauth-protected-resource/mcp","/.well-known/oauth-authorization-server"}));
+        ConnectorAuth fallback(nullptr);
+        QSignalSpy advertised(&fallback,&ConnectorAuth::confirm);
+        fallback.mcp(QUrl(issuer + "/mcp"),{},"Bearer");
+        QTRY_COMPARE(advertised.size(),1);
+        QVERIFY(fallback.signInDetails().endsWith("Requested permissions: read:me offline_access"));
+    }
+
+    void mcpStreamableHttp()
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost,0));
+        int posts = 0;
+        connect(&server,&QTcpServer::newConnection,this,[&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket,&QTcpSocket::readyRead,socket,[&,socket] {
+                auto data = socket->property("request").toByteArray() + socket->readAll();
+                socket->setProperty("request",data);
+                auto boundary = data.indexOf("\r\n\r\n");
+                if (boundary < 0) return;
+                auto headers = data.left(boundary).toLower();
+                auto body = data.mid(boundary+4);
+                const auto n = QRegularExpression("content-length: (\\d+)").match(QString::fromLatin1(headers));
+                if (body.size() < n.captured(1).toInt()) return;
+                const auto message = QJsonDocument::fromJson(body).object();
+                const auto method = message["method"].toString();
+                if (posts++) {
+                    QVERIFY(headers.contains("mcp-session-id: abc"));
+                    QVERIFY(headers.contains("mcp-protocol-version: 2025-11-25"));
+                }
+                if (method == "notifications/initialized") {
+                    socket->write("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    socket->disconnectFromHost();
+                    return;
+                }
+                auto response = fixtureMcpReply(message);
+                QByteArray mime = "application/json";
+                if (method == "tools/call") {
+                    QCOMPARE(message["params"].toObject()["name"].toString(),"echo");
+                    mime = "text/event-stream";
+                    response = ": start\r\n\r\ndata: " + response + "\r\n\r\n";
+                }
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: " + mime + "\r\nMcp-Session-Id: abc\r\nConnection: close\r\nContent-Length: "
+                              + QByteArray::number(response.size()) + "\r\n\r\n" + response);
+                socket->disconnectFromHost();
+            });
+        });
+        McpSession session({{"name","Example"},{"transport","http"},
+            {"url",QString("http://127.0.0.1:%1/mcp").arg(server.serverPort())},
+            {"toolPolicy",fixtureMcpPolicy()}});
+        checkMcp(session,"Example");
+        QCOMPARE(posts,11);
+    }
+
+#if QT_CONFIG(process)
+    void mcpStdio()
+    {
+        McpSession session({{"name","Fixture"},{"transport","stdio"},{"command",QCoreApplication::applicationFilePath()},
+            {"args",QJsonArray{"--mcp-test-server"}},{"toolPolicy",fixtureMcpPolicy()}});
+        checkMcp(session,"Fixture");
+        session.cancel();
+        QVERIFY(!session.ready());
+    }
+#endif
+
+    void mcpApproval()
+    {
+        ChatController controller(nullptr);
+        controller.setApprovalMode("always");
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.connectorTools.append({{"name","mcp_example"},{"type","function"},
+            {"parameters",QJsonObject{{"type","object"}}}});
+        ChatControllerTestAccess::setTurn(controller,request);
+        ChatResult result;
+        result.rawOutputItems = {QJsonObject{{"type","function_call"},{"call_id","test"},
+            {"name","mcp_example"},{"arguments","{}"}}};
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller,result,ApiProvider::OpenAIResponses));
+        auto &model = ChatControllerTestAccess::messages(controller);
+        QCOMPARE(model.rowCount(),1);
+        QVERIFY(model.messages().first().approval["manualOnly"].toBool());
+        controller.resolveToolApproval(0,"no");
+        QVERIFY(QJsonDocument(model.messages().at(1).rawOutputItems).toJson().contains("denied"));
+    }
+
+    void graphManagedScopesAndOperations()
+    {
+        using namespace MicrosoftGraph;
+        QJsonObject reg{{"scope","Mail.Read Mail.Read.Shared Calendars.Read Calendars.Read.Shared Files.Read.All Sites.Read.All Chat.Read OnlineMeetings.Read Mail.Send Mail.ReadWrite Calendars.ReadWrite"}};
+        QCOMPARE(scopes(reg).size(),13);
+        QVERIFY(scopes(reg).contains("offline_access"));
+        QVERIFY(!allowed("outlook_send_mail",{},{}));
+        QVERIFY(!allowed("outlook_email_search",{{"mailbox","somebody@example.org"}},{}));
+        QVERIFY(allowed("outlook_email_search",{{"mailbox","somebody@example.org"}},reg));
+        QVERIFY(scopes({{"scope","Mail.Read unknown"}}).isEmpty());
+        const QJsonObject allArgs{{"mailbox","shared@example.org"},{"query","test"},{"folderId","abc"},
+            {"messageId","id_0="},{"conversationId","thread"},{"attachmentId","attachment"},
+            {"start","2026-03-10T09:00:00Z"},{"end","2026-03-10T10:00:00Z"},
+            {"siteId","tenant.example.org,123,456"},{"driveId","abc!def"},{"itemId","item"},
+            {"chatId","19:example@thread.v2"},{"eventId","event"},{"meetingId","meeting"},
+            {"subject","Example"},{"body","Fixture text"},{"location","Room"},
+            {"response","accept"},{"isRead",false},{"categories",QJsonArray{"Red"}},
+            {"to",QJsonArray{"recipient@example.org"}},{"attendees",QJsonArray{"attendee@example.org"}}};
+        auto list = tools(reg);
+        QVERIFY(list.size() >= 30);
+        for (const auto &t : list) {
+            const auto name = t["name"].toString();
+            const auto props = t["parameters"].toObject()["properties"].toObject();
+            QJsonObject args;
+            for (auto key : props.keys())
+                if (allArgs.contains(key)) args.insert(key,allArgs.value(key));
+            auto op = request(name,args);
+            QVERIFY2(op.url.isValid(),qPrintable(name));
+            QCOMPARE(op.url.host(),"graph.microsoft.com");
+            QVERIFY(op.url.path().startsWith("/v1.0/"));
+            QVERIFY(allowed(name,args,reg));
+            if (writes(name)) {
+                QVERIFY(op.method != "GET");
+                QVERIFY(!args.contains("mailbox"));
+            }
+            auto denied = reg;
+            denied["toolPolicy"] = QJsonObject{{name,"blocked"}};
+            QVERIFY(!allowed(name,args,denied));
+            args["url"] = "https://example.org";
+            QVERIFY(!request(name,args).url.isValid());
+        }
+        const auto msg = request("outlook_read_message",{{"mailbox","test@example.org"},{"messageId","x"}});
+        QCOMPARE(msg.url.path(),"/v1.0/users/test@example.org/messages/x");
+        QVERIFY(!msg.url.query().contains("internetMessageHeaders"));
+        const auto headers = request("outlook_read_message",{{"messageId","x"},{"headersOnly",true}});
+        QCOMPARE(QUrlQuery(headers.url).queryItemValue("$select"),"id,internetMessageId,internetMessageHeaders");
+        QVERIFY(!request("outlook_read_message",{{"messageId","x"},{"headersOnly","yes"}}).url.isValid());
+        const QJsonArray hops{QJsonObject{{"name","Received"},{"value","first"}},
+                              QJsonObject{{"name","Received"},{"value","second"}}};
+        const auto output = result("outlook_read_message",{{"internetMessageHeaders",hops}},1);
+        QCOMPARE(output["data"].toObject()["internetMessageHeaders"].toArray(),hops);
+        QVERIFY(!request("outlook_read_message",{{"messageId","../messages"}}).url.isValid());
+        auto read = request("sharepoint_read_file",{{"driveId","id"},{"itemId","file"}});
+        QCOMPARE(read.url.path(),"/v1.0/drives/id/items/file/content");
+        QVERIFY(read.download);
+        auto send = request("outlook_send_mail",{{"subject","Example"},{"body","Body"},{"to",QJsonArray{"to@example.org"}}});
+        QCOMPARE(send.method,"POST");
+        QCOMPARE(send.url.path(),"/v1.0/me/sendMail");
+        QCOMPARE(send.body["message"].toObject()["body"].toObject()["content"].toString(),"Body");
+        QVERIFY(!request("outlook_send_mail",{{"subject","A"},{"body","B"},{"to",QJsonArray{"a@b.c,b@a.c"}}}).url.isValid());
+        QVERIFY(!request("outlook_create_event",{{"subject","A"},{"start","now"},{"end","later"}}).url.isValid());
+        auto draft = send.body["message"].toObject();
+        draft.insert("id","id");
+        draft.insert("isDraft",true);
+        draft.insert("hasAttachments",false);
+        draft.insert("ccRecipients",QJsonArray{});
+        draft.insert("bccRecipients",QJsonArray{});
+        QJsonObject args{{"messageId","id"},{"subject","Example"},{"body","Body"},{"to",QJsonArray{"to@example.org"}}};
+        QVERIFY(draftMatches("outlook_send_draft",args,draft));
+        draft.insert("bccRecipients",QJsonArray{"hidden@example.org"});
+        QVERIFY(!draftMatches("outlook_send_draft",args,draft));
+        auto resource = result("sharepoint_search",{{"data",QJsonObject{{"@microsoft.graph.downloadUrl","private"}}}},5);
+        QVERIFY(!QJsonDocument(resource).toJson().contains("private"));
+    }
+
+    void embeddedMcpContent()
+    {
+        QImage px(3,3,QImage::Format_RGB32);
+        px.fill(Qt::blue);
+        QBuffer buf;
+        QVERIFY(buf.open(QIODevice::WriteOnly));
+        QVERIFY(px.save(&buf,"PNG"));
+        auto content = QJsonArray{
+            QJsonObject{{"type","image"},{"mimeType","image/png"},{"data",QString::fromLatin1(buf.data().toBase64())}},
+            QJsonObject{{"type","resource"},{"resource",QJsonObject{
+                {"uri","mem://example"},{"mimeType","text/plain"},{"blob","SGVsbG8="}}}}};
+        auto out = ConnectorContent::mcpResult({{"content",content},{"image_path","untrusted"}});
+        QVERIFY(!out.contains("image_path"));
+        QCOMPARE(out["images"].toArray().size(),1);
+        QCOMPARE(out["content"].toArray().at(1).toObject()["extracted"].toObject()["text"].toString(),"Hello");
+        auto text = ConnectorContent::extract("<p>Test</p>","text/html");
+        QCOMPARE(text["text"].toString(),"Test");
+    }
+
+    void microsoftGraphReadOnly()
+    {
+        const QString tool = "outlook_email_search";
+        const auto latest = MicrosoftGraph::requestUrl(tool, {{"limit", 1}, {"order", "newest"}});
+        QCOMPARE(latest.host(), "graph.microsoft.com");
+        QCOMPARE(latest.path(), "/v1.0/me/messages");
+        QCOMPARE(QUrlQuery(latest).queryItemValue("$top"), "1");
+        QCOMPARE(QUrlQuery(latest).queryItemValue("$orderby"), "receivedDateTime desc");
+        QVERIFY(!QUrlQuery(latest).hasQueryItem("$search"));
+        const auto search = MicrosoftGraph::requestUrl(tool, {{"query", "Q&A + test%20"}, {"folderName", "Inbox"}});
+        QCOMPARE(search.path(), "/v1.0/me/mailFolders/inbox/messages");
+        QCOMPARE(QUrlQuery(search).queryItemValue("$search", QUrl::FullyDecoded), "\"Q&A + test%20\"");
+        QVERIFY(!QUrlQuery(search).hasQueryItem("$orderby"));
+        for (const auto &bad : QList<QJsonObject>{{{"limit", 0}}, {{"limit", 11}}, {{"limit", 1.5}},
+                 {{"folderName", "../me"}}, {{"url", "https://example.org"}}, {{"query", 42}},
+                 {{"order", "oldest"}, {"query", "meeting"}}})
+            QVERIFY(MicrosoftGraph::requestUrl(tool, bad).isEmpty());
+        QVERIFY(MicrosoftGraph::requestUrl("outlook_send_mail", {}).isEmpty());
+        QVERIFY(MicrosoftGraph::requestUrl("get_me", {{"id", "other"}}).isEmpty());
+        QJsonObject item{{"bodyPreview", "Preview"}, {"subject", "One"}, {"body", "hidden"},
+                         {"from", QJsonObject{{"emailAddress", QJsonObject{{"address", "me@example.org"}}}}}};
+        const auto output = MicrosoftGraph::result(tool, {{"value", QJsonArray{item, item}},
+                                                          {"@odata.nextLink", "hidden"}}, 1);
+        const auto messages = output["messages"].toArray();
+        QCOMPARE(messages.size(), 1);
+        QCOMPARE(messages.first().toObject()["sender"].toString(), "me@example.org");
+        QCOMPARE(messages.first().toObject()["summary"].toString(), "Preview");
+        QVERIFY(!QJsonDocument(output).toJson().contains("hidden"));
+        QVERIFY(!MicrosoftGraph::result(tool, {}, 1)["success"].toBool());
+    }
+
+    void microsoftToolPayloads()
+    {
+        for (auto provider : {ApiProvider::OpenAIResponses, ApiProvider::AnthropicMessages,
+                              ApiProvider::OpenRouterChat, ApiProvider::NvidiaChat}) {
+            ChatRequest request;
+            request.model.provider = provider;
+            const auto &adapter = protocolAdapter(provider);
+            QVERIFY(!QJsonDocument(adapter.buildPayload(request)).toJson().contains("outlook_email_search"));
+            request.enableMicrosoft365 = true;
+            const auto json = QJsonDocument(adapter.buildPayload(request)).toJson();
+            QVERIFY(json.contains("outlook_email_search"));
+            QVERIFY(json.contains("get_me"));
+            QVERIFY(!json.contains("refresh_token"));
+            QVERIFY(!json.contains("outlook_send_mail"));
+        }
+    }
+
+#ifdef MYCHATTY_MICROSOFT365
+    void microsoftApproval()
+    {
+        ChatController controller(nullptr);
+        ChatControllerTestAccess::useProbeClient(controller);
+        ChatRequest request;
+        request.enableMicrosoft365 = true;
+        request.model.displayName = "Test model";
+        ChatControllerTestAccess::setTurn(controller, request);
+        ChatResult result;
+        result.rawOutputItems = {QJsonObject{{"type", "function_call"}, {"call_id", "mail"},
+            {"name", "outlook_email_search"}, {"arguments", "{\"limit\":1}"}}};
+        QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::OpenAIResponses));
+        auto &model = ChatControllerTestAccess::messages(controller);
+        QCOMPARE(model.rowCount(), 1);
+        const auto approval = model.messages().first().approval;
+        QVERIFY(!approval["manualOnly"].toBool());
+        QVERIFY(approval["reason"].toString().contains("OpenAI"));
+        QCOMPARE(approval["arguments"].toString(),"{\"limit\":1}");
+        controller.resolveToolApproval(0, "no");
+        QVERIFY(QJsonDocument(model.messages().at(1).rawOutputItems).toJson().contains("denied"));
+    }
+
+    void microsoftServerReview()
+    {
+        for (const QString scenario : {"always","not_flagged","flagged","missing","write"}) {
+            ChatController controller(nullptr);
+            ChatControllerTestAccess::useProbeClient(controller);
+            const bool write = scenario == "write";
+            ChatRequest request;
+            request.enableMicrosoft365 = true;
+            request.microsoftRegistration = {{"scope","Mail.Read Mail.ReadWrite"}};
+            request.anthropicSafeguards = scenario != "always";
+            controller.setApprovalMode(request.anthropicSafeguards ? "review" : "always");
+            ChatControllerTestAccess::setTurn(controller, request);
+            ChatResult result;
+            result.rawResponse["stop_reason"] = "tool_use";
+            result.rawOutputItems = {QJsonObject{{"type","tool_use"},{"id","mail"},
+                {"name",write ? "outlook_mark_read" : "outlook_email_search"},{"input",QJsonObject{}}}};
+            if (request.anthropicSafeguards && scenario != "missing") {
+                QJsonObject verdict{{"type","evaluated"},{"outcome",write ? QString("not_flagged") : scenario}};
+                QJsonObject status{{"type","available"},{"tool_uses",QJsonObject{{"mail",verdict}}}};
+                result.rawResponse["safeguard_results"] = QJsonArray{QJsonObject{{"type","dangerous_tool_use"},{"status",status}}};
+            }
+            QSignalSpy prompts(&controller, &ChatController::toolApprovalRequested);
+            QVERIFY(ChatControllerTestAccess::continueAfterToolCalls(controller, result, ApiProvider::AnthropicMessages));
+            const bool automatic = scenario == "always" || scenario == "not_flagged";
+            QCOMPARE(prompts.size(), automatic ? 0 : 1);
+            const auto &first = ChatControllerTestAccess::messages(controller).messages().first();
+            if (automatic)
+                QVERIFY(QJsonDocument(first.rawOutputItems).toJson().contains("Connect Microsoft 365"));
+            else {
+                QCOMPARE(first.approval["manualOnly"].toBool(),write);
+                if (scenario == "flagged") QVERIFY(first.approval["reason"].toString().contains("Flagged"));
+            }
+        }
+    }
+
+#ifdef Q_OS_WIN
+    void microsoftRefreshAndRestart()
+    {
+        const QString tenant = "11111111-1111-4111-8111-111111111111";
+        const QString client = "22222222-2222-4222-8222-222222222222";
+        const QByteArray key = "MyChatty/Microsoft365/" + tenant.toUtf8() + "/" + client.toUtf8();
+        QSettings settings;
+        auto cleanup = qScopeGuard([&] {
+            settings.remove("microsoft365");
+            MicrosoftTokenStore::remove(key);
+        });
+        settings.setValue("microsoft365/tenantId", tenant);
+        settings.setValue("microsoft365/clientId", client);
+        settings.setValue("microsoft365/connected", true);
+        QVERIFY(MicrosoftTokenStore::write(key, "fixture+original/=%"));
+        QVERIFY(MicrosoftTokenStore::read(key + "-other").isEmpty());
+        FixtureNetwork fixture;
+        fixture.replies = {
+            R"({"access_token":"access1","expires_in":3600,"refresh_token":"rotated","token_type":"Bearer"})",
+            R"({"displayName":"Test User","mail":"profile@example.org"})",
+            R"({"access_token":"access2","expires_in":3600,"refresh_token":"rotated2","token_type":"Bearer"})",
+            R"({"value":[{"subject":"Hello","bodyPreview":"Test"}]})"
+        };
+        {
+            Microsoft365 ms(&fixture);
+            QVERIFY(ms.connected());
+            QVERIFY(fixture.requests.isEmpty());
+            ms.checkConnection();
+            QTRY_VERIFY(!ms.busy());
+            QVERIFY2(ms.status().contains("Test User"), qPrintable(ms.status()));
+            QCOMPARE(fixture.requests.size(), 2);
+            QCOMPARE(fixture.requests[0].url().host(), "login.microsoftonline.com");
+            QCOMPARE(fixture.refreshForms.size(),1);
+            QVERIFY(fixture.refreshForms.first().contains("refresh_token=fixture%2Boriginal%2F%3D%25"));
+            QVERIFY(!fixture.refreshForms.first().contains("client_secret"));
+            QVERIFY(fixture.refreshForms.first().contains("scope="));
+            QCOMPARE(fixture.requests[1].rawHeader("Authorization"), "Bearer access1");
+            QCOMPARE(MicrosoftTokenStore::read(key), "rotated");
+        }
+        Microsoft365 restarted(&fixture);
+        QJsonObject output;
+        restarted.execute("outlook_email_search", {{"limit", 1}}, [&](auto result) { output = result; });
+        QTRY_VERIFY(!restarted.busy());
+        QCOMPARE(fixture.requests.size(), 4);
+        QCOMPARE(fixture.refreshForms.size(),2);
+        QVERIFY(fixture.refreshForms.last().contains("refresh_token=rotated"));
+        QCOMPARE(fixture.requests[3].rawHeader("Authorization"), "Bearer access2");
+        QCOMPARE(MicrosoftTokenStore::read(key), "rotated2");
+        QVERIFY(output["success"].toBool());
+        QVERIFY(!QJsonDocument(output).toJson().contains("access2"));
+        fixture.delays.append(50);
+        output = {};
+        restarted.execute("get_me", {}, [&](auto result) { output = result; });
+        restarted.cancel();
+        QTest::qWait(80);
+        QVERIFY(output.isEmpty());
+        restarted.disconnectAccount();
+        QVERIFY(!restarted.connected());
+        QVERIFY(MicrosoftTokenStore::read(key).isEmpty());
+    }
+#endif
+#endif
 
     void threadHistory()
     {
@@ -472,6 +1418,8 @@ private slots:
         QCOMPARE(store.anthropicModelCount(), 1);
         QVERIFY(!store.discoveryStatus().isEmpty());
         store.setAnthropicBaseUrl("https://custom.invalid/v1");
+        QVERIFY(store.anthropicKey().isEmpty());
+        store.setAnthropicKey("replacement-key");
         store.setAnthropicBearer(false);
         store.save(true);
         QTRY_VERIFY(!store.discovering());
@@ -3506,5 +4454,19 @@ PAT: EP2866157A1
 
 };
 
-QTEST_MAIN(CoreTests)
+int main(int argc, char **argv)
+{
+    if (argc == 2 && QByteArray(argv[1]) == "--mcp-test-server") {
+        std::string line;
+        while (std::getline(std::cin,line)) {
+            const auto msg = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+            if (msg.contains("id"))
+                std::cout << fixtureMcpReply(msg).constData() << std::endl;
+        }
+        return 0;
+    }
+    QGuiApplication app(argc,argv);
+    CoreTests test;
+    return QTest::qExec(&test,argc,argv);
+}
 #include "test_core.moc"

@@ -176,7 +176,11 @@ void SettingsStore::setAnthropicBaseUrl(const QString &value)
 {
     if (m_anthropicBaseUrl == value)
         return;
+    // A changed endpoint must never inherit the previous endpoint’s key.
+    m_anthropicKey.clear();
+    m_gatewayToken.clear();
     m_anthropicBaseUrl = value;
+    emit anthropicKeyChanged();
     if (!m_anthropicWorkspaceId.isEmpty()) {
         m_anthropicWorkspaceId.clear();
         emit anthropicWorkspaceIdChanged();
@@ -185,10 +189,20 @@ void SettingsStore::setAnthropicBaseUrl(const QString &value)
     emit anthropicBaseUrlChanged();
 }
 
+void SettingsStore::useGateway(QString token, QDateTime expiry)
+{
+    setAnthropicKey({});
+    setAnthropicBearer(true);
+    m_gatewayToken = std::move(token);
+    m_gatewayExpiry = expiry;
+    emit anthropicKeyChanged();
+}
+
 void SettingsStore::setAnthropicKey(const QString &value)
 {
     if (m_anthropicKey == value)
         return;
+    m_gatewayToken.clear();
     m_anthropicKey = value;
     clearAnthropicModels();
     emit anthropicKeyChanged();
@@ -213,7 +227,9 @@ void SettingsStore::setAnthropicBearer(bool value)
 {
     if (m_anthropicBearer == value)
         return;
+    m_gatewayToken.clear();
     m_anthropicBearer = value;
+    emit anthropicKeyChanged();
     clearAnthropicModels();
     emit anthropicBearerChanged();
 }
@@ -262,7 +278,7 @@ void SettingsStore::fetchAnthropicPage(const QString &cursor)
     request.anthropicBaseUrl = m_anthropicBaseUrl;
     request.anthropicWorkspaceId = m_anthropicWorkspaceId;
     request.anthropicBearer = m_anthropicBearer;
-    request.apiKey = m_anthropicKey;
+    request.apiKey = inferenceKey();
     auto req = AnthropicAPI::networkRequest(request, true);
     if (!req.url().isValid() || request.apiKey.trimmed().isEmpty()) {
         m_discoveryStatus = "Check the base URL, API key and optional workspace ID.";
@@ -352,7 +368,7 @@ void SettingsStore::save(bool loadModels)
     settings.setValue("javaScriptUseEnabled", m_javaScriptUseEnabled);
     settings.setValue("webBrowserEnabled", m_webBrowserEnabled);
     settings.setValue("pageScreenshotsEnabled", m_pageScreenshotsEnabled);
-    if (loadModels && !discovering() && m_anthropicModels.isEmpty() && !m_anthropicKey.trimmed().isEmpty()) {
+    if (loadModels && !discovering() && m_anthropicModels.isEmpty() && !inferenceKey().trimmed().isEmpty()) {
         m_saveDiscoveredModels = true;
         discoverAnthropicModels();
     }
@@ -362,12 +378,15 @@ void SettingsStore::reload()
 {
     QSettings settings;
     clearAnthropicModels();
+    m_gatewayToken.clear();
     m_anthropicKey = settings.value("anthropicKey", QString()).toString();
     m_anthropicWorkspaceId = settings.value("anthropicWorkspaceId").toString();
     m_anthropicBaseUrl = settings.value("anthropicBaseUrl").toString();
-    // Upgrade the old default only when there are no credentials to redirect.
+    // Legacy settings had no authentication-mode field. Preserve a deliberately
+    // selected direct endpoint even before the user supplies its new key.
     if (m_anthropicKey.trimmed().isEmpty() && m_anthropicWorkspaceId.trimmed().isEmpty()
-        && (m_anthropicBaseUrl.isEmpty() || m_anthropicBaseUrl == "https://api.anthropic.com/v1")) {
+        && (m_anthropicBaseUrl.isEmpty() || (m_anthropicBaseUrl == "https://api.anthropic.com/v1"
+                                            && !settings.contains("anthropicBearer")))) {
         m_anthropicBaseUrl = defaultMessagesUrl;
         m_anthropicBearer = true;
     } else {

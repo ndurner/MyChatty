@@ -72,6 +72,9 @@ struct ChatRequest {
     bool enableJavaScriptUse = false;
     bool hasSharedFolders = false;
     bool enableWebBrowser = false;
+    bool enableMicrosoft365 = false;
+    QJsonObject microsoftRegistration;
+    QList<QJsonObject> connectorTools;
     bool enablePageScreenshots = false;
     int maxOutputTokens = 0;
     bool stream = true;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QDateTime>
 #include <QJsonArray>
 #include <QPointer>
 #include <QSet>
@@ -11,6 +12,7 @@ namespace MyChatty {
 
 class SettingsStore : public QObject {
     Q_OBJECT
+    Q_PROPERTY(bool gatewaySignedIn READ gatewaySignedIn NOTIFY anthropicKeyChanged)
     Q_PROPERTY(QString anthropicBaseUrl READ anthropicBaseUrl WRITE setAnthropicBaseUrl NOTIFY anthropicBaseUrlChanged)
     Q_PROPERTY(QString anthropicKey READ anthropicKey WRITE setAnthropicKey NOTIFY anthropicKeyChanged)
     Q_PROPERTY(QString anthropicWorkspaceId READ anthropicWorkspaceId WRITE setAnthropicWorkspaceId NOTIFY anthropicWorkspaceIdChanged)
@@ -36,6 +38,9 @@ public:
     QString anthropicBaseUrl() const { return m_anthropicBaseUrl; }
     void setAnthropicBaseUrl(const QString &value);
     QString anthropicKey() const { return m_anthropicKey; }
+    bool gatewaySignedIn() const { return !m_gatewayToken.isEmpty() && m_gatewayExpiry > QDateTime::currentDateTimeUtc(); }
+    QString inferenceKey() const { return gatewaySignedIn() ? m_gatewayToken : m_anthropicKey; }
+    void useGateway(QString token, QDateTime expiry);
     void setAnthropicKey(const QString &value);
     QString anthropicWorkspaceId() const { return m_anthropicWorkspaceId; }
     void setAnthropicWorkspaceId(const QString &value);
@@ -99,6 +104,8 @@ protected:
     virtual QNetworkAccessManager *createDiscoveryNetwork();
 
 private:
+    QString m_gatewayToken;
+    QDateTime m_gatewayExpiry;
     QString m_anthropicBaseUrl;
     QString m_anthropicKey = QString();
     QString m_anthropicWorkspaceId = QString();

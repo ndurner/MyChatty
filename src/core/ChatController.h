@@ -5,8 +5,12 @@
 #include "ChatMessageModel.h"
 #include "ConversationStore.h"
 #include "SettingsStore.h"
+#include "ConnectorHub.h"
 #include "SpeechService.h"
 #include "ScriptSession.h"
+#ifdef MYCHATTY_MICROSOFT365
+#include "Microsoft365.h"
+#endif
 #include <QSet>
 
 #include <QObject>
@@ -41,9 +45,13 @@ class ChatController : public QObject {
     Q_PROPERTY(QString selectedMenuTitle READ selectedMenuTitle NOTIFY selectedModelChanged)
     Q_PROPERTY(QString approvalMode READ approvalMode WRITE setApprovalMode NOTIFY approvalModeChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(QObject *microsoft365 READ microsoft365 CONSTANT)
+    Q_PROPERTY(QObject *connectors READ connectors CONSTANT)
     Q_PROPERTY(QString toast READ toast NOTIFY toastChanged)
     Q_PROPERTY(int queuedPromptCount READ queuedPromptCount NOTIFY queuedPromptsChanged)
 public:
+    QObject *microsoft365();
+    QObject *connectors() { return &m_connectors; }
     QString approvalMode() const { return m_approvalMode; }
     void setApprovalMode(const QString &mode);
     explicit ChatController(SettingsStore *settings, QObject *parent = nullptr);
@@ -154,6 +162,7 @@ private:
         QString approvalId;
         ToolCall call;
         ToolBatch batch;
+        QPointer<McpSession> approvalSession;
     };
 
     ToolBatch toolBatchForResult(const ChatResult &result, ApiProvider provider, int toolDepth) const;
@@ -167,12 +176,13 @@ private:
     void stopScript();
     void appendToolOutputMessages(const ToolBatch &batch);
     void appendSyntheticCancellation(const QString &callId, ApiProvider provider);
-    void requestToolApproval(ToolBatch batch, const ToolCall &call);
+    void requestToolApproval(ToolBatch batch, const ToolCall &call, const ConnectorHub::ToolApproval &policy);
     void appendToolOutputsAndContinue(const ToolBatch &batch);
 
     friend class ChatControllerTestAccess;
 
     SettingsStore *m_settings = nullptr;
+    ConnectorHub m_connectors;
     ChatMessageModel m_messages;
     QList<Attachment> m_pendingAttachments;
     QList<Conversation> m_conversations;
@@ -210,6 +220,10 @@ private:
     QPointer<QNetworkReply> m_reviewReply;
     ChatRequest m_turnRequest;
     std::unique_ptr<ExaSearch> m_exaSearch;
+#ifdef MYCHATTY_MICROSOFT365
+    Microsoft365 m_microsoft;
+#endif
+    bool m_connectorPending = false;
     std::unique_ptr<ScriptSession> m_script;
     QSet<QString> m_scriptGrants;
     QSet<QNetworkReply *> m_fetchReplies;

@@ -452,7 +452,7 @@ Item {
 
                     SelectableTextEdit {
                         width: parent.width
-                        text: approvalBox.reviewing ? (root.approval.reason ? root.approval.reason + "\n\n" : "") + root.approval.arguments
+                        text: approvalBox.reviewing ? [root.approval.reason, root.approval.arguments].filter(Boolean).join("\n")
                                                     : root.approval.url || ""
                         textFormat: TextEdit.PlainText
                         wrapMode: TextEdit.Wrap
@@ -468,7 +468,7 @@ Item {
                         visible: approvalBox.reviewing && root.approval.status === "pending"
                         spacing: 8
                         Button {
-                            text: "Yes"
+                            text: root.approval.microsoftWrite ? "Confirm change" : "Yes"
                             onClicked: controller.resolveToolApproval(root.index, "yes")
                             background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
                         }
@@ -478,9 +478,15 @@ Item {
                             background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
                         }
                         Button {
-                            visible: controller.approvalMode !== "review"
+                            visible: controller.approvalMode !== "review" && !root.approval.manualOnly
                             text: "Yes, and approve for me"
                             onClicked: controller.resolveToolApproval(root.index, "review")
+                            background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
+                        }
+                        Button {
+                            visible: !!root.approval.trustTool
+                            text: controller.approvalMode === "ask" ? "Trust tool and enable review" : "Trust tool for this session"
+                            onClicked: controller.resolveToolApproval(root.index, "trust")
                             background: Rectangle { radius: 14; color: "#ffffff"; border.color: "#e0cc8f" }
                         }
                     }

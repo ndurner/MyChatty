@@ -37,6 +37,7 @@ without duplicating request serialization or streaming parsing code.
 - Web search settings for provider-backed search and optional
   [Exa](https://exa.ai/) search.
 - Optional Code Interpreter plugin for local JavaScript evaluation.
+- Optional native Microsoft 365 connection for Outlook, calendars, Teams, meetings, OneDrive and SharePoint on Windows and macOS.
 - Optional Web Browser plugin that opens web pages in a local Qt
   WebView, converts the rendered DOM to Markdown, caches line-range text slices,
   and can provide sequential screenshot tiles when enabled in Advanced Settings.
@@ -197,7 +198,146 @@ Useful options:
 By default, live CLI responses are cached under the platform cache directory so
 repeat probes do not spend API credits unnecessarily.
 
+## Microsoft 365
+
+### Prerequisites
+1. **Qt Network Authorization.** Available under GPL or a commercial license: [Network Authorization](https://doc.qt.io/qt-6/qtnetworkauth-index.html) The desktop connector is built when
+that module is available. To exclude it, configure with
+`-DMYCHATTY_ENABLE_MICROSOFT365=OFF`.
+
+1. `tenant_id` and `client_id` of a Microsoft Entra public desktop application registered for the
+   `http://localhost` redirect URI. May be obtained via Claude Platform Bootstrap (see below).
+2. If not distributed via Bootstrap: in **Settings → Microsoft 365**, enter the tenant and client IDs, select
+   **Connect** and finish sign-in in your browser. The app uses authorization
+   code flow with PKCE and a temporary loopback listener.
+3. Use **Check connection** for a direct profile lookup without a model call.
+   In chat, try “Summarize the newest email in my Inbox” or “Find mail from
+   alice@example.org about invoices.” A tool-capable model can request
+   `get_me` or `outlook_email_search`. Reads follow the chat approval setting.
+   **Approve for me** asks when auto review flags a call or is unavailable.
+   **Approve always** skips read prompts. Changes always require confirmation.
+
+MyChatty generally supports the following operations:
+
+- Outlook folders, full messages, conversation messages, file attachments,
+  drafts, replies, forwarding, sending, categories and read state.
+- Calendar views, event details, availability, event changes and invitation
+  responses. Use UTC for dates. Supply an owner email for shared calendars or
+  mailboxes with the corresponding delegated read permission.
+- Site search, document libraries, drive search, folder browsing and file
+  extraction. Downloads are limited to 8 MiB. The reader handles text, HTML
+  and supported images. Office XML text (DOCX, XLSX, PPTX) uses Qt Core
+  private headers when available. PDF text requires Qt PDF at build time.
+- Teams chat lists, messages, message search and meeting lookup by ID or URL.
+
 ## Claude Platform
+
+### Managed setup and connectors
+
+On Windows and macOS with Qt NetworkAuth, open **Settings → Claude Platform →
+Bootstrap configuration**. Check the URL, issuer, public OIDC client ID and
+scopes before selecting **Bootstrap**. Windows can prefill these from the
+machine’s Claude policy. macOS reads the managed Claude preferences plist. For a "3P" gateway with its own device-code
+endpoint, leave external OIDC unchecked. You can also import a previously
+exported Claude Desktop bootstrap JSON file (flat V1 or nested V2).
+
+**Apply configuration** saves the plugin catalog and replaces the Claude connection, clearing
+the previous key. A gateway can supply a base URL
+and interactive OIDC configuration. Claude Platform on AWS uses the workspace
+region, workspace ID and an API key.
+
+**Save** loads the offered model list if necessary. **View configuration** shows a
+filtered snapshot for inspection. MyChatty revalidates saved online profiles
+on startup and periodically. It attempts silent
+renewal when a refresh credential is available. If consent is required,
+use **Sign in to gateway** or run bootstrap again. A new gateway destination
+or authentication configuration requires review. File imports are snapshots
+and must be replaced on expiry.
+
+The snapshot includes connector and marketplace definitions, the source,
+expiry and ETag. MyChatty uses Windows DPAPI or macOS Keychain for this data
+and for OAuth refresh credentials. Other builds keep the catalog in memory.
+The bootstrap access token and gateway bearer stay out of the API key field.
+On Windows, MyChatty stores DPAPI-protected files under
+`%LOCALAPPDATA%\NilsDurner\MyChatty\`. Microsoft 365 uses `microsoft365.bin`.
+Synapse and MCP refresh tokens, public registrations and the connector
+catalog use separate `connector-<hash>.bin` files. The hash identifies
+the storage entry. Windows protects the contents under your user account.
+On macOS these entries use the Keychain service `de.ndurner.MyChatty.microsoft365`.
+Manually entered provider API keys are separate. MyChatty saves them
+through QSettings without application-level encryption, under
+`HKEY_CURRENT_USER\Software\NilsDurner\MyChatty` on Windows.
+
+No marketplace content is fetched. A catalog lists available servers. It
+does not install plugins or start processes.
+
+Open **Settings → Connectors → Manage connectors** to review entries.
+
+- Choose **Configure** for a managed server. Changes to its connection
+  details need review. Removed or expired entries stop providing tools.
+- With one compatible Microsoft registration, applying the configuration
+  prefills the tenant and client IDs. If several are available, or you have
+  a different saved registration, choose one under **Connectors**. Use
+  **Connect** under **Microsoft 365** to authorize Graph separately. Only
+  the global cloud and GUID registrations are supported. Required brokers
+  and unsupported sensitivity label or site restrictions prevent connection.
+- For external servers, **Connect** starts a session and discovers tools.
+  HTTP uses MCP Streamable HTTP, with JSON and SSE responses. OAuth supports
+  public clients using PKCE, protected-resource discovery and dynamic public
+  registration when offered. Check the issuer and scopes before continuing.
+  After a successful connection, MyChatty remembers HTTPS OAuth connectors
+  with refresh credentials and reconnects silently on startup. Previously
+  configured connectors need one successful connection with this version.
+  Reconnection requires unchanged settings and a valid catalog for managed
+  entries. Local processes and other servers still start manually. If sign-in
+  expires, choose **Connect** or **Try again** to sign in through the browser.
+  Active sessions renew OAuth credentials where available. Lost sessions
+  get a bounded restart attempt without repeating the interrupted tool call.
+  Legacy standalone SSE endpoints, confidential
+  clients and built-in connectors other than Microsoft 365 are unsupported.
+- To add a custom server, enter an HTTP URL or import a portable JSON file.
+  A local command runs with your user permissions. Inspect its program,
+  arguments and environment before connecting. On Windows use an executable
+  or the standard Node.js npx installation. No command runs on import.
+
+Use a text editor such as Notepad++ to maintain the original `.mcp.json`.
+Import takes a copy. Remove the old entry and reimport to pick up edits.
+Here is an example.
+
+```json
+{
+  "mcpServers": {
+    "Example": { "type": "http", "url": "https://example.org/mcp" },
+    "Local": { "type": "stdio", "command": "example-server", "args": ["--stdio"] }
+  }
+}
+```
+
+Connected servers contribute their tool schemas to the selected model.
+If offered, resources and prompt templates are available via approved list,
+read and get operations. Returned prompts remain data. MyChatty can display
+embedded images to image-capable models and extract supported resource content.
+Blocked tools are filtered. Managed tools marked `allow` or read-only,
+resource reads and prompt lookups follow the same chat approval setting
+as Microsoft 365 reads. **Always ask** prompts on each call, **Approve for me**
+requires a favorable review, and **Approve always** skips eligible prompts.
+Explicit `ask` rules and tools marked writable or destructive always prompt.
+`ask-session` requires confirmation before chat approvals apply for that connection.
+For unclassified tools and custom HTTP or local servers, **Yes** approves
+one call. Trusting an individual tool lets it follow chat approvals until
+disconnect. Only trust tools you know, since a server can misrepresent its
+behavior. Results are shared with the provider and stored
+in the conversation. **Disconnect** also disables startup reconnection.
+Trust granted to an individual tool lasts only for the current connection.
+Removing a definition
+does not revoke authorization at the issuer.
+
+Export writes portable definitions. It skips built-ins, restricted entries,
+headers, environment maps and URLs with queries. Review command arguments
+before sharing. MyChatty does not interpret shell substitutions or execute
+credential helpers.
+
+### Manual setup
 
 Open **Settings → Claude Platform**. This connection uses the Anthropic
 Messages API and supports compatible gateways serving other models. The app defaults to [Claude Platform
@@ -217,7 +357,7 @@ for local testing.
 a key and no cached models. Choose **Claude Platform** in the model selector to
 use the discovered models. **Refresh** updates an existing list. Save to
 keep the refreshed list. Changing the endpoint, credentials, workspace or
-authentication mode clears it. Opening the app makes no discovery request.
+authentication mode clears it. Opening the app makes no model discovery request.
 The model selector uses each model's advertised
 [effort levels](https://platform.claude.com/docs/en/build-with-claude/effort).
 Default omits `output_config.effort`, including for models without metadata.
