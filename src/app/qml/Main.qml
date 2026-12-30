@@ -20,7 +20,7 @@ ApplicationWindow {
         color: "#ffffff"
     }
 
-    Row {
+    Item {
         id: header
         anchors.left: parent.left
         anchors.right: parent.right
@@ -29,21 +29,19 @@ ApplicationWindow {
         anchors.rightMargin: 18
         anchors.topMargin: Math.max(12, SafeArea.margins.top)
         height: 58
-        spacing: 14
         z: 2
-        property real selectorButtonWidth: chatList.count > 0 ? Math.min(300, header.width - 188)
-                                                              : Math.min(270, header.width - 170)
 
         IconButton {
-            text: "☰"
-            buttonSize: 52
-            font.pixelSize: 25
+            id: menuButton
+            iconName: "menu"
+            text: "Menu"
             onClicked: sidebar.open()
         }
 
         Button {
+            anchors.horizontalCenter: parent.horizontalCenter
             height: 52
-            width: header.selectorButtonWidth
+            width: Math.min(300, header.width - 2 * (menuButton.width + 14))
             text: chatController.selectorLabel
             font.pixelSize: chatController.selectorLabel.length > 18 ? 18 : 22
             onClicked: selector.open()
@@ -63,39 +61,38 @@ ApplicationWindow {
             }
         }
 
-        Item {
-            width: Math.max(0, header.width - 52 - header.selectorButtonWidth - (chatList.count > 0 ? 116 : 52) - 56)
-            height: 1
-        }
-
-        Button {
-            visible: chatList.count > 0
-            height: 52
-            width: 84
-            text: "✎    ⋯"
-            font.pixelSize: 24
-            onClicked: chatController.newChat()
-            background: Rectangle {
-                radius: 26
-                color: "#f7f7f7"
-                border.color: "#ffffff"
+        IconButton {
+            anchors.right: parent.right
+            readonly property bool offerTemporary: chatList.count === 0 && !chatController.temporaryChat
+            iconName: offerTemporary ? "dashedChat" : "compose"
+            text: offerTemporary ? "Start temporary chat" :
+                  chatController.temporaryChat ? "Leave temporary chat and start a new chat" : "New chat"
+            onClicked: {
+                if (offerTemporary)
+                    chatController.startTemporaryChat()
+                else
+                    chatController.newChat()
             }
         }
+    }
 
-        IconButton {
-            visible: chatList.count === 0
-            text: "◌"
-            buttonSize: 52
-            font.pixelSize: 30
-            onClicked: chatController.newChat()
-        }
+    Text {
+        id: temporaryNotice
+        anchors.top: header.bottom
+        anchors.horizontalCenter: parent.horizontalCenter
+        visible: chatController.temporaryChat
+        height: visible ? 24 : 0
+        verticalAlignment: Text.AlignVCenter
+        text: "Temporary chat · Not saved to history"
+        color: "#555555"
+        font.pixelSize: 13
     }
 
     ListView {
         id: chatList
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: header.bottom
+        anchors.top: temporaryNotice.bottom
         anchors.bottom: composerWrap.top
         anchors.topMargin: 24
         anchors.leftMargin: 0
@@ -151,6 +148,11 @@ ApplicationWindow {
 
     Connections {
         target: chatController
+
+        function onTemporaryChatChanged() {
+            if (!chatController.temporaryChat)
+                composer.finishEdit()
+        }
 
         function onUserMessageSubmitted(row) {
             Qt.callLater(function() {

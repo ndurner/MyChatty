@@ -335,22 +335,23 @@ Item {
                     background: Rectangle { radius: 20; color: "transparent" }
                 }
 
-                Button {
+                IconButton {
                     id: sendButton
-                    width: 48
-                    height: 48
+                    buttonSize: 48
+                    foreground: "#ffffff"
+                    stroke: "transparent"
+                    fill: enabled ? "#111111" : "#aaaaaa"
+                    pressedFill: "#393939"
                     anchors.verticalCenter: parent.verticalCenter
                     enabled: controller.busy || root.editRow >= 0
                                  || textArea.length > 0 || controller.pendingAttachments.length > 0
                     readonly property bool canSteer: controller.busy
                                                        && controller.supportsMidTurnSteering
                                                        && textArea.length > 0
-                    text: controller.busy && !canSteer ? "■" : (root.editRow >= 0 ? "✓" : "↑")
-                    font.pixelSize: controller.busy && !canSteer ? 20 : 25
-                    font.weight: Font.Bold
-                    Accessible.name: canSteer ? "Steer current response"
-                                             : controller.busy ? "Abort"
-                                             : (root.editRow >= 0 ? "Save" : "Send")
+                    iconName: canSteer ? "send" : controller.busy ? "stop"
+                              : root.editRow >= 0 ? "save" : "send"
+                    text: canSteer ? "Steer current response" : controller.busy ? "Abort"
+                          : root.editRow >= 0 ? "Save" : "Send"
                     onClicked: {
                         if (controller.busy) {
                             if (canSteer) {
@@ -367,18 +368,6 @@ Item {
                             controller.sendMessage(textArea.text)
                             textArea.text = ""
                         }
-                    }
-                    contentItem: Text {
-                        text: sendButton.text
-                        color: "#ffffff"
-                        font: sendButton.font
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                    background: Rectangle {
-                        radius: 24
-                        color: !sendButton.enabled ? "#777777"
-                            : controller.busy && !sendButton.canSteer ? "#e5484d" : "#000000"
                     }
                 }
             }

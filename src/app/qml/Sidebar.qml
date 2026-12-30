@@ -124,19 +124,15 @@ Popup {
                     color: "#111111"
                 }
             }
-            Button {
+            IconButton {
                 width: 82
-                height: 54
-                text: "⚙"
-                font.pixelSize: 24
+                buttonSize: 54
+                fill: "#f2f2f2"
+                iconName: "settings"
+                text: "Settings"
                 onClicked: {
                     root.close()
                     root.settingsRequested()
-                }
-                background: Rectangle {
-                    radius: 27
-                    color: "#f2f2f2"
-                    border.color: "#ffffff"
                 }
             }
         }
