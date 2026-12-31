@@ -15,13 +15,25 @@ static QString escapeHtml(QString text)
 
 static QString renderInline(QString text)
 {
+    // Streaming reparses the message as it grows. Compile patterns once,
+    // rather than once per paragraph per update.
+    static const QRegularExpression lineBreak("&lt;br\\s*/?&gt;", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression imageLink("!\\[([^\\]]*)\\]\\((https?://[^\\s)]+)\\)");
+    static const QRegularExpression link("\\[([^\\]]+)\\]\\((https?://[^\\s)]+)\\)");
+    static const QRegularExpression bareUrl("(?<![\"'=])(https?://[^\\s<]+)");
+    static const QRegularExpression boldStars("\\*\\*([^*]+)\\*\\*");
+    static const QRegularExpression boldUnderscores("__([^_]+)__");
+    static const QRegularExpression italicStars("(?<!\\*)\\*([^*]+)\\*(?!\\*)");
+    static const QRegularExpression italicUnderscores("(?<!_)_([^_]+)_(?!_)");
+    static const QRegularExpression strike("~~([^~]+)~~");
+
     text = escapeHtml(std::move(text));
-    text.replace(QRegularExpression("&lt;br\\s*/?&gt;", QRegularExpression::CaseInsensitiveOption), "<br/>");
+    text.replace(lineBreak, "<br/>");
 
     // Protect code spans while applying the other inline rules. In particular,
     // underscores inside code must not be interpreted as emphasis markers.
     QStringList codeSpans;
-    const QRegularExpression inlineCode("`([^`\\n]+)`");
+    static const QRegularExpression inlineCode("`([^`\\n]+)`");
     qsizetype codeOffset = 0;
     while (true) {
         const QRegularExpressionMatch match = inlineCode.match(text, codeOffset);
@@ -33,12 +45,9 @@ static QString renderInline(QString text)
         text.replace(match.capturedStart(), match.capturedLength(), placeholder);
         codeOffset = match.capturedStart() + placeholder.size();
     }
-    text.replace(QRegularExpression("!\\[([^\\]]*)\\]\\((https?://[^\\s)]+)\\)"),
-                 "<a href=\"\\2\">\\1</a>");
-    text.replace(QRegularExpression("\\[([^\\]]+)\\]\\((https?://[^\\s)]+)\\)"),
-                 "<a href=\"\\2\">\\1</a>");
+    text.replace(imageLink, "<a href=\"\\2\">\\1</a>");
+    text.replace(link, "<a href=\"\\2\">\\1</a>");
 
-    QRegularExpression bareUrl("(?<![\"'=])(https?://[^\\s<]+)");
     qsizetype offset = 0;
     while (true) {
         const QRegularExpressionMatch match = bareUrl.match(text, offset);
@@ -62,11 +71,11 @@ static QString renderInline(QString text)
         offset = match.capturedStart(1) + replacement.size();
     }
 
-    text.replace(QRegularExpression("\\*\\*([^*]+)\\*\\*"), "<strong>\\1</strong>");
-    text.replace(QRegularExpression("__([^_]+)__"), "<strong>\\1</strong>");
-    text.replace(QRegularExpression("(?<!\\*)\\*([^*]+)\\*(?!\\*)"), "<em>\\1</em>");
-    text.replace(QRegularExpression("(?<!_)_([^_]+)_(?!_)"), "<em>\\1</em>");
-    text.replace(QRegularExpression("~~([^~]+)~~"), "<s>\\1</s>");
+    text.replace(boldStars, "<strong>\\1</strong>");
+    text.replace(boldUnderscores, "<strong>\\1</strong>");
+    text.replace(italicStars, "<em>\\1</em>");
+    text.replace(italicUnderscores, "<em>\\1</em>");
+    text.replace(strike, "<s>\\1</s>");
 
     for (qsizetype i = 0; i < codeSpans.size(); ++i) {
         text.replace(QString("\u0001CODE%1\u0002").arg(i),
@@ -212,6 +221,9 @@ static QVariantMap parseTableRow(const QStringList &lines, int columnCount)
 
 static QVariantList parseBlocks(const QString &markdown)
 {
+    static const QRegularExpression shortFence("^``[A-Za-z0-9_+.-]*$");
+    static const QRegularExpression bulletItem("^[-*+]\\s+(.*)$");
+    static const QRegularExpression numberedItem("^\\d+[.)]\\s+(.*)$");
     QVariantList blocks;
     QStringList paragraph;
     QVariantList listItems;
@@ -248,8 +260,7 @@ static QVariantList parseBlocks(const QString &markdown)
         QString line = lines.at(lineIndex);
         const QString fenceCandidate = line.trimmed();
         const bool tripleFence = fenceCandidate.startsWith("```");
-        const bool doubleFence = !tripleFence
-            && QRegularExpression("^``[A-Za-z0-9_+.-]*$").match(fenceCandidate).hasMatch();
+        const bool doubleFence = !tripleFence && shortFence.match(fenceCandidate).hasMatch();
         if (tripleFence || doubleFence || (inCodeFence && fenceCandidate == "``")) {
             if (inCodeFence) {
                 QVariantMap row = block("code");
@@ -329,7 +340,7 @@ static QVariantList parseBlocks(const QString &markdown)
             continue;
         }
 
-        const QRegularExpressionMatch unordered = QRegularExpression("^[-*+]\\s+(.*)$").match(trimmed);
+        const QRegularExpressionMatch unordered = bulletItem.match(trimmed);
         if (unordered.hasMatch()) {
             flushParagraph();
             listOrdered = false;
@@ -341,7 +352,7 @@ static QVariantList parseBlocks(const QString &markdown)
             continue;
         }
 
-        const QRegularExpressionMatch ordered = QRegularExpression("^\\d+[.)]\\s+(.*)$").match(trimmed);
+        const QRegularExpressionMatch ordered = numberedItem.match(trimmed);
         if (ordered.hasMatch()) {
             flushParagraph();
             listOrdered = true;

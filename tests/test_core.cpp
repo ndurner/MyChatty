@@ -36,6 +36,7 @@
 #include <QSignalSpy>
 #include <QSettings>
 #include <QScopeGuard>
+#include <QSemaphore>
 #include <QUuid>
 #include <QStandardPaths>
 #include <QTest>
@@ -342,6 +343,18 @@ public:
     static ChatMessageModel &messages(ChatController &controller)
     {
         return controller.m_messages;
+    }
+
+    static QThreadPool &historyWriter(ChatController &controller)
+    {
+        return controller.m_historyWriter;
+    }
+
+    static void completeStream(ChatController &controller, const QString &text, const QString &reasoning)
+    {
+        controller.queueTextDelta(controller.m_streamAssistantRow, text);
+        controller.queueReasoningDelta(controller.m_streamAssistantRow, reasoning);
+        controller.completePendingRequestIfReady();
     }
 
     static void primeStreamingAbort(ChatController &controller,
@@ -2697,6 +2710,57 @@ private slots:
         QCOMPARE(PersistentApiClientProbe::sendCount, 2);
     }
 
+    void completedReplyIsUsableWhileHistoryWriterIsBlocked()
+    {
+        QSemaphore release;
+        ChatController controller(nullptr);
+        auto &writer = ChatControllerTestAccess::historyWriter(controller);
+        writer.start([&release] { release.acquire(); });
+        const auto unblock = qScopeGuard([&release] { release.release(); });
+
+        controller.sendMessage("First");
+        const auto id = ChatControllerTestAccess::conversationId(controller);
+        auto &model = ChatControllerTestAccess::messages(controller);
+        ChatMessage assistant = model.messages().last();
+        assistant.text = "Beginning ";
+        assistant.streaming = true;
+        model.update(1, assistant);
+        ChatResult result;
+        const QString tail(500, 'x');
+        result.text = assistant.text + tail;
+        result.reasoning = QString(400, 'r');
+        ChatControllerTestAccess::primeStreamingAbort(controller, 1, result, ApiProvider::OpenAIResponses);
+        ChatControllerTestAccess::completeStream(controller, tail, result.reasoning);
+        QVERIFY(!controller.busy());
+        QVERIFY(!model.messages().last().streaming);
+        QCOMPARE(model.messages().last().text, result.text);
+        QCOMPARE(model.messages().last().reasoning, result.reasoning);
+        controller.newChat();
+        controller.loadConversation(id);
+        QCOMPARE(model.rowCount(), 2);
+        QCOMPARE(model.messages().last().text, result.text);
+        controller.sendMessage("Follow-up");
+        QCOMPARE(model.rowCount(), 4);
+    }
+
+    void historyWritesDrainInOrderOnShutdown()
+    {
+        QString id;
+        {
+            ChatController controller(nullptr);
+            controller.sendMessage("First");
+            id = ChatControllerTestAccess::conversationId(controller);
+            controller.sendMessage("Second");
+            controller.newChat();
+            controller.sendMessage("Other conversation");
+        }
+        ChatController reopened(nullptr);
+        reopened.loadConversation(id);
+        const auto &messages = ChatControllerTestAccess::messages(reopened).messages();
+        QCOMPARE(messages.size(), 4);
+        QCOMPARE(messages.at(2).text, QString("Second"));
+    }
+
     void temporaryChatStaysOutOfHistory()
     {
         // No settings or API key. The missing-key response exercises the save path offline.
@@ -2706,6 +2770,7 @@ private slots:
         QVERIFY(!saved.isEmpty());
         const auto id = ChatControllerTestAccess::conversationId(controller);
         QVERIFY(!id.isEmpty());
+        ChatControllerTestAccess::historyWriter(controller).waitForDone();
         QFile history(ConversationStore::storagePath());
         QVERIFY(history.open(QIODevice::ReadOnly));
         const auto before = history.readAll();
@@ -2736,6 +2801,7 @@ private slots:
         QCOMPARE(controller.messages()->rowCount(), 0);
         controller.sendMessage("Back to normal");
         QVERIFY(controller.recents() != saved);
+        ChatControllerTestAccess::historyWriter(controller).waitForDone();
         QVERIFY(history.open(QIODevice::ReadOnly));
         const auto after = history.readAll();
         QVERIFY(after.contains("Back to normal"));

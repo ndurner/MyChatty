@@ -14,6 +14,7 @@
 #include <QSet>
 
 #include <QObject>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVariantList>
 #include <QStringList>
@@ -149,7 +150,7 @@ private:
     void leaveTemporaryChat();
     void importAttachmentsToWorkspace(const QList<Attachment> &attachments);
     void persistCurrentConversation();
-    void refreshRecents();
+    void saveConversation(Conversation conversation);
     QString apiKeyForModel(const ModelInfo &model) const;
     QString titleForConversation() const;
     ChatMessage *assistantMessageAt(int row);
@@ -234,6 +235,8 @@ private:
     QSet<QString> m_scriptGrants;
     QSet<QNetworkReply *> m_fetchReplies;
     QString m_conversationSystemPrompt;
+    // A single writer preserves submission order and drains before destruction.
+    QThreadPool m_historyWriter;
 };
 
 } // namespace MyChatty

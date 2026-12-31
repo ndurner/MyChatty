@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 
@@ -102,21 +103,28 @@ QList<Conversation> ConversationStore::load()
     return conversations;
 }
 
-void ConversationStore::saveAll(const QList<Conversation> &conversations)
+bool ConversationStore::saveAll(const QList<Conversation> &conversations)
 {
     QJsonArray array;
     for (const Conversation &conversation : conversations) {
         array.append(conversationToJson(conversation));
     }
-    QFile file(storagePath());
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        file.write(QJsonDocument(QJsonObject{{"conversations", array}}).toJson(QJsonDocument::Indented));
-    }
+    QSaveFile file(storagePath());
+    if (!file.open(QIODevice::WriteOnly))
+        return false;
+    const auto json = QJsonDocument(QJsonObject{{"conversations", array}}).toJson(QJsonDocument::Indented);
+    return file.write(json) == json.size() && file.commit();
 }
 
-void ConversationStore::upsert(const Conversation &conversation)
+bool ConversationStore::upsert(const Conversation &conversation)
 {
     QList<Conversation> conversations = load();
+    updateRecents(conversations, conversation);
+    return saveAll(conversations);
+}
+
+void ConversationStore::updateRecents(QList<Conversation> &conversations, const Conversation &conversation)
+{
     bool replaced = false;
     for (Conversation &existing : conversations) {
         if (existing.id == conversation.id) {
@@ -134,7 +142,6 @@ void ConversationStore::upsert(const Conversation &conversation)
     while (conversations.size() > 100) {
         conversations.removeLast();
     }
-    saveAll(conversations);
 }
 
 QVariantList ConversationStore::recentsAsVariant(const QList<Conversation> &conversations)

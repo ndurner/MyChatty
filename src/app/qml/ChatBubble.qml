@@ -7,7 +7,6 @@ Item {
     required property bool isUser
     required property bool isAssistant
     required property string text
-    required property string html
     required property var blocks
     required property string reasoning
     required property bool outputLimitReached
@@ -58,6 +57,27 @@ Item {
 
     function openLink(link) {
         Qt.openUrlExternally(link)
+    }
+
+    // Each paragraph delegate owns a text editor and a selection menu. Render
+    // adjacent paragraphs in one editor, preserving the column's spacing.
+    function displayBlocks(source, spacing) {
+        if (source.length < 2)
+            return source
+        const result = []
+        for (let i = 0; i < source.length; ++i) {
+            const first = source[i]
+            if (first.type !== "paragraph" || source[i + 1]?.type !== "paragraph") {
+                result.push(first)
+                continue
+            }
+            let html = '<p style="margin:0">' + first.html + '</p>'
+            while (source[i + 1]?.type === "paragraph") {
+                html += '<p style="margin:' + spacing + 'px 0 0 0">' + source[++i].html + '</p>'
+            }
+            result.push({ type: "paragraph", html: html })
+        }
+        return result
     }
 
     width: ListView.view ? ListView.view.width : 400
@@ -505,7 +525,7 @@ Item {
                 width: parent.width
                 spacing: 10
                 Repeater {
-                    model: root.blocks
+                    model: root.displayBlocks(root.blocks, parent.spacing)
                     delegate: Loader {
                         width: parent.width
                         property real contentHeight: item ? item.implicitHeight : 0

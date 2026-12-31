@@ -25,8 +25,9 @@ struct Conversation {
 class ConversationStore {
 public:
     static QList<Conversation> load();
-    static void saveAll(const QList<Conversation> &conversations);
-    static void upsert(const Conversation &conversation);
+    static bool saveAll(const QList<Conversation> &conversations);
+    static bool upsert(const Conversation &conversation);
+    static void updateRecents(QList<Conversation> &conversations, const Conversation &conversation);
     static QString storagePath();
     static QVariantList recentsAsVariant(const QList<Conversation> &conversations);
 };

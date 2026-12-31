@@ -113,7 +113,8 @@ ChatController::ChatController(SettingsStore *settings, QObject *parent)
     }
     m_streamFlushTimer.setInterval(24);
     connect(&m_streamFlushTimer, &QTimer::timeout, this, &ChatController::flushStreamDeltas);
-    refreshRecents();
+    m_historyWriter.setMaxThreadCount(1);
+    m_conversations = ConversationStore::load();
     normalizeSelectedEffort();
     connect(&m_speech, &SpeechService::ready, this, [this](const QString &) {
         setToast(QStringLiteral("Audio opened."));
@@ -827,13 +828,15 @@ void ChatController::flushStreamDeltas()
 
 void ChatController::completePendingRequestIfReady()
 {
-    if (!m_hasPendingCompletion || !m_pendingTextDelta.isEmpty() || !m_pendingReasoningDelta.isEmpty()) {
-        if (m_hasPendingCompletion && !m_streamFlushTimer.isActive()) {
-            m_streamFlushTimer.start();
-        }
+    if (!m_hasPendingCompletion) {
         return;
     }
 
+    // Once the response is complete, publish its tail and the finished state
+    // together instead of replaying the backlog over more timer ticks.
+    m_streamFlushTimer.stop();
+    const QString textTail = std::exchange(m_pendingTextDelta, {});
+    const QString reasoningTail = std::exchange(m_pendingReasoningDelta, {});
     const ChatResult result = m_pendingCompletionResult;
     const ApiProvider provider = m_pendingCompletionProvider;
     const int toolDepth = m_pendingCompletionToolDepth;
@@ -845,6 +848,8 @@ void ChatController::completePendingRequestIfReady()
 
     ChatMessage *message = assistantMessageAt(assistantRow);
     if (message) {
+        message->text += textTail;
+        message->reasoning += reasoningTail;
         if (message->text.isEmpty()) {
             message->text = result.text;
         }
@@ -1411,7 +1416,6 @@ void ChatController::forkConversation(int row)
         forkedMessages.append(currentMessages.at(i));
     }
 
-    const QString previousConversationId = m_currentConversationId;
     m_currentConversationId = newId("conv");
     clearSharedFolders();
     setApprovalMode("ask");
@@ -1421,9 +1425,6 @@ void ChatController::forkConversation(int row)
     persistCurrentConversation();
 
     setToast(QStringLiteral("Forked chat."));
-    if (!previousConversationId.isEmpty()) {
-        refreshRecents();
-    }
 }
 
 void ChatController::shareMessage(int)
@@ -1759,8 +1760,7 @@ void ChatController::importConversation(const QUrl &url)
     conversation.createdAt = now;
     conversation.updatedAt = now;
     conversation.messages = messages;
-    ConversationStore::upsert(conversation);
-    refreshRecents();
+    saveConversation(conversation);
     setToast(QStringLiteral("Imported “%1” into chat history.").arg(conversation.title));
 }
 
@@ -1852,13 +1852,22 @@ void ChatController::persistCurrentConversation()
     conversation.updatedAt = QDateTime::currentDateTimeUtc();
     conversation.messages = m_messages.messages();
     m_currentConversationId = conversation.id;
-    ConversationStore::upsert(conversation);
-    refreshRecents();
+    saveConversation(std::move(conversation));
 }
 
-void ChatController::refreshRecents()
+void ChatController::saveConversation(Conversation conversation)
 {
-    m_conversations = ConversationStore::load();
+    // Reopening a snapshot must never restore a live streaming indicator.
+    if (!conversation.messages.isEmpty() && conversation.messages.constLast().streaming)
+        conversation.messages.last().streaming = false;
+    ConversationStore::updateRecents(m_conversations, conversation);
+    m_historyWriter.start([this, snapshot = std::move(conversation)] {
+        if (!ConversationStore::upsert(snapshot)) {
+            QMetaObject::invokeMethod(this, [this] {
+                setToast(QStringLiteral("Could not save chat history to disk."));
+            }, Qt::QueuedConnection);
+        }
+    });
     emit recentsChanged();
 }
 
