@@ -174,6 +174,7 @@ qt_add_qml_module(MyChatty
         src/app/qml/AttachmentMenuIcon.qml
         src/app/qml/AttachmentMenuRow.qml
         src/app/qml/ChatBubble.qml
+        src/app/qml/ChatList.qml
         src/app/qml/Composer.qml
         src/app/qml/ConnectorPanel.qml
         src/app/qml/Chevron.qml
@@ -210,6 +211,11 @@ qt_add_executable(mychatty_core_tests
 set_target_properties(mychatty_core_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 target_link_libraries(mychatty_core_tests PRIVATE mychatty_core Qt6::Test)
 add_test(NAME mychatty_core_tests COMMAND mychatty_core_tests)
+if(TARGET Qt6::qmltestrunner AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME mychatty_chat_list
+        COMMAND Qt6::qmltestrunner -platform offscreen -style Basic
+                -input "${CMAKE_CURRENT_SOURCE_DIR}/tests/qml/tst_ChatList.qml")
+endif()
 
 install(TARGETS MyChatty mychatty-cli
     BUNDLE DESTINATION .

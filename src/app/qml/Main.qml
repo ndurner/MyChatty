@@ -88,61 +88,16 @@ ApplicationWindow {
         font.pixelSize: 13
     }
 
-    ListView {
+    ChatList {
         id: chatList
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: temporaryNotice.bottom
         anchors.bottom: composerWrap.top
         anchors.topMargin: 24
-        anchors.leftMargin: 0
-        anchors.rightMargin: 0
-        clip: true
-        spacing: 4
-        flickableDirection: Flickable.VerticalFlick
-        cacheBuffer: Math.max(0, Math.round(height * 1.5))
-        model: chatController.messages
-        delegate: ChatBubble {
-            controller: chatController
-            onEditRequested: function(row, text) {
-                composer.startEdit(row, text)
-            }
-        }
-
-        DragHandler {
-            id: touchScroll
-            target: null
-            acceptedDevices: PointerDevice.TouchScreen
-            xAxis.enabled: false
-            grabPermissions: PointerHandler.CanTakeOverFromAnything
-            property real startContentY: 0
-
-            function updateContentPosition() {
-                const fingerDelta = centroid.scenePosition.y - centroid.scenePressPosition.y
-                const minimum = chatList.originY
-                const maximum = Math.max(minimum,
-                                         chatList.originY + chatList.contentHeight - chatList.height)
-                chatList.contentY = Math.max(minimum,
-                                             Math.min(maximum, startContentY - fingerDelta))
-            }
-
-            onActiveChanged: {
-                if (active) {
-                    chatList.cancelFlick()
-                    startContentY = chatList.contentY
-                    updateContentPosition()
-                } else {
-                    const velocity = -centroid.velocity.y
-                    chatList.returnToBounds()
-                    if (Math.abs(velocity) > 1)
-                        chatList.flick(0, velocity)
-                }
-            }
-
-            onCentroidChanged: {
-                if (active)
-                    updateContentPosition()
-            }
+        controller: chatController
+        onEditRequested: function(row, text) {
+            composer.startEdit(row, text)
         }
     }
 
@@ -152,20 +107,6 @@ ApplicationWindow {
         function onTemporaryChatChanged() {
             if (!chatController.temporaryChat)
                 composer.finishEdit()
-        }
-
-        function onUserMessageSubmitted(row) {
-            Qt.callLater(function() {
-                chatList.forceLayout()
-                chatList.positionViewAtIndex(row, ListView.Contain)
-            })
-        }
-
-        function onToolApprovalRequested(row) {
-            Qt.callLater(function() {
-                chatList.forceLayout()
-                chatList.positionViewAtIndex(row, ListView.Contain)
-            })
         }
     }
 

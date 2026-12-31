@@ -215,6 +215,14 @@ Item {
             width: parent.width
             spacing: 12
 
+            Text {
+                visible: root.streaming && !root.text && !root.hasUsefulReasoning(root.reasoning)
+                         && root.toolCalls.length === 0
+                text: qsTr("Thinking…")
+                color: "#777777"
+                font.pixelSize: 17
+            }
+
             SelectableTextEdit {
                 visible: root.hasUsefulReasoning(reasoning)
                 width: parent.width
